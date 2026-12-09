@@ -7,9 +7,10 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.adapters.postgres.fixture_seeder import seed_fixture_into_session
 from app.adapters.postgres.models import (
     AppStateModel,
     AuditCheckpointModel,
@@ -47,7 +48,6 @@ from app.application.ports import (
     StoredStepUpChallenge,
     StoredUser,
 )
-from app.application.security import hash_password
 from app.domain.governance import (
     ActorContext,
     ProcurementStatus,
@@ -58,7 +58,6 @@ from app.domain.governance import (
 from app.domain.ledger import InventoryBatch, LedgerEvent, StockPosition
 from app.domain.master_data import AwareClass, Facility, FacilityTier, Medicine, VenClass
 from app.domain.optimizer import RelayCorridor, TransportLane, VehicleRouteSpec
-from app.fixtures.loader import load_golden_fixture
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -881,215 +880,6 @@ class SqlAlchemySupplyRepository:
             public_key_b64=row.public_key_b64,
         )
 
-    def load_fixture_into_db(
-        self, fixture_id: str, proposer_id: UUID, now: datetime
-    ) -> None:
+    def load_fixture_into_db(self, fixture_id: str) -> None:
         """Reset operational tables to the chosen simulated golden fixture (dev/demo only)."""
-        fx = load_golden_fixture(fixture_id)
-        for tbl in (
-            ProcurementProposalModel,
-            TransferProposalModel,
-            MaterializedRiskSummaryModel,
-            StockPositionModel,
-            RelayCorridorModel,
-            FacilityLaneModel,
-        ):
-            self._s.execute(delete(tbl))
-
-        if self._s.bind is not None and self._s.bind.dialect.name == "postgresql":
-            self._s.execute(text("TRUNCATE inventory_ledger CASCADE;"))
-            self._s.execute(delete(InventoryBatchModel))
-            self._s.execute(delete(MedicineModel))
-        else:
-            for b in self._s.scalars(select(InventoryBatchModel)).all():
-                ref = self._s.scalar(
-                    select(InventoryLedgerModel.id)
-                    .where(InventoryLedgerModel.batch_id == b.id)
-                    .limit(1)
-                )
-                if ref is None:
-                    self._s.delete(b)
-                else:
-                    b.on_hand_base = 0
-                    b.reserved_base = 0
-            for m in self._s.scalars(select(MedicineModel)).all():
-                ref = self._s.scalar(
-                    select(InventoryLedgerModel.id)
-                    .where(InventoryLedgerModel.medicine_id == m.id)
-                    .limit(1)
-                )
-                if ref is None:
-                    self._s.delete(m)
-                else:
-                    m.sku = f"ARCHIVE-{m.sku}-{str(m.id)[:6]}"
-            self._s.flush()
-
-        # Clear user facility references before swapping fixture facility UUIDs
-        for u in self._s.scalars(select(UserModel)).all():
-            u.facility_id = None
-        self._s.flush()
-
-        for fac in fx.facilities:
-            by_code = self._s.scalar(select(FacilityModel).where(FacilityModel.code == fac.code))
-            if by_code is not None and by_code.id != fac.id:
-                # Re-point any historical ledger events in dev/test before replacing facility row
-                if self._s.bind is not None and self._s.bind.dialect.name == "postgresql":
-                    self._s.execute(text("TRUNCATE inventory_ledger CASCADE;"))
-                has_ledger = self._s.scalar(
-                    select(InventoryLedgerModel.id).where(
-                        InventoryLedgerModel.facility_id == by_code.id
-                    ).limit(1)
-                )
-                if has_ledger is None:
-                    self._s.delete(by_code)
-                    self._s.flush()
-                else:
-                    by_code.code = f"ARCHIVE-{by_code.code}-{str(by_code.id)[:6]}"
-                    self._s.flush()
-
-            existing_fac = self._s.get(FacilityModel, fac.id)
-            if existing_fac is None:
-                self._s.add(
-                    FacilityModel(
-                        id=fac.id,
-                        code=fac.code,
-                        name=fac.name,
-                        tier=fac.tier.value,
-                        region=fac.region,
-                        has_cold_chain=fac.has_cold_chain,
-                        is_cold_chain_verified=fac.is_cold_chain_verified,
-                        is_controlled_licensed=fac.is_controlled_licensed,
-                        catchment_pop=fac.catchment_pop,
-                        procurement_budget_remaining=fac.procurement_budget_remaining,
-                        transport_budget_remaining=fac.transport_budget_remaining,
-                        last_verified_at=fac.last_verified_at,
-                    )
-                )
-            else:
-                existing_fac.code = fac.code
-                existing_fac.name = fac.name
-                existing_fac.region = fac.region
-                existing_fac.is_cold_chain_verified = fac.is_cold_chain_verified
-
-        # Ensure demo users map cleanly to the active fixture's facility IDs & region
-        region = fx.facilities[0].region
-        fac_a_id = fx.facilities_by_code["FAC-A"].id
-        fac_b_id = fx.facilities_by_code["FAC-B"].id
-        fac_c_id = fx.facilities_by_code["FAC-C"].id
-        demo_pw_hash = hash_password("DemoPass#2026")
-        demo_users = [
-            ("pharmacist_a", "Pharmacist Rampur (Demo)", Role.PHARMACIST, fac_a_id),
-            ("pharmacist_b", "Pharmacist Shivpuri (Demo)", Role.PHARMACIST, fac_b_id),
-            ("pharmacist_c", "Pharmacist Kolaras (Demo)", Role.PHARMACIST, fac_c_id),
-            ("manager_a", "Manager FAC-A (Demo)", Role.FACILITY_MANAGER, fac_a_id),
-            ("manager_b", "Manager FAC-B (Demo)", Role.FACILITY_MANAGER, fac_b_id),
-            ("approver_reg", "Regional Approver (Demo)", Role.REGIONAL_APPROVER, None),
-            ("auditor_1", "District Auditor (Demo)", Role.AUDITOR, None),
-            ("admin_1", "Platform Admin (Demo)", Role.ADMIN, None),
-        ]
-        for uname, dname, urole, f_id in demo_users:
-            existing_user = self._s.scalar(select(UserModel).where(UserModel.username == uname))
-            if existing_user is None:
-                self._s.add(
-                    UserModel(
-                        id=uuid4(),
-                        username=uname,
-                        display_name=dname,
-                        password_hash=demo_pw_hash,
-                        role=urole.value,
-                        facility_id=f_id,
-                        region=region,
-                        is_active=True,
-                    )
-                )
-            else:
-                existing_user.facility_id = f_id
-                existing_user.region = region
-
-        self._s.flush()
-
-        for med in fx.medicines:
-            self._s.add(
-                MedicineModel(
-                    id=med.id,
-                    sku=med.sku,
-                    name=med.name,
-                    inn_group=med.inn_group,
-                    synonyms_json=json.dumps(list(med.synonyms)),
-                    base_unit=med.base_unit,
-                    units_per_pack=med.units_per_pack,
-                    pack_label=med.pack_label,
-                    ven_class=med.ven_class.value,
-                    aware_class=med.aware_class.value,
-                    requires_cold_chain=med.requires_cold_chain,
-                    is_controlled=med.is_controlled,
-                    min_shelf_life_days=med.min_shelf_life_days,
-                    unit_cost=med.unit_cost,
-                    moq_base_units=med.moq_base_units,
-                    max_transfer_units_per_dispatch=med.max_transfer_units_per_dispatch,
-                )
-            )
-        self._s.flush()
-        for ln in fx.lanes:
-            self._s.add(
-                FacilityLaneModel(
-                    id=ln.id,
-                    from_facility_id=ln.from_facility_id,
-                    to_facility_id=ln.to_facility_id,
-                    distance_km=ln.distance_km,
-                    transit_days=ln.transit_days,
-                    fixed_cost=ln.fixed_cost,
-                    cost_per_unit=ln.cost_per_unit,
-                    max_units_per_dispatch=ln.max_units_per_dispatch,
-                    cold_chain_capable=ln.cold_chain_capable,
-                )
-            )
-        for rc in fx.relay_corridors:
-            self._s.add(
-                RelayCorridorModel(
-                    id=rc.id,
-                    donor_facility_id=rc.donor_facility_id,
-                    hub_facility_id=rc.hub_facility_id,
-                    dest_facility_id=rc.dest_facility_id,
-                    total_distance_km=rc.total_distance_km,
-                    total_transit_days=rc.total_transit_days,
-                    fixed_cost=rc.fixed_cost,
-                    cost_per_unit=rc.cost_per_unit,
-                    max_units_per_dispatch=rc.max_units_per_dispatch,
-                    cold_chain_capable=rc.cold_chain_capable,
-                )
-            )
-        for st_list in fx.states_by_med.values():
-            for st in st_list:
-                self._s.add(
-                    StockPositionModel(
-                        facility_id=st.facility.id,
-                        medicine_id=st.position.medicine_id,
-                        stock_version=st.position.stock_version,
-                        on_hand_base=st.position.on_hand_base,
-                        reserved_base=st.position.reserved_base,
-                        in_transit_base=st.position.in_transit_base,
-                        quarantined_base=st.position.quarantined_base,
-                        daily_demand=st.daily_demand,
-                        safety_stock=st.safety_stock,
-                        confidence=st.confidence,
-                        outbound_frozen=st.position.outbound_frozen,
-                        has_negative_collision=st.position.has_negative_collision,
-                        is_dirty=True,
-                        last_count_at=st.position.last_count_at,
-                    )
-                )
-                for batch in st.batches:
-                    self._s.add(
-                        InventoryBatchModel(
-                            id=batch.id,
-                            facility_id=batch.facility_id,
-                            medicine_id=batch.medicine_id,
-                            batch_number=batch.batch_number,
-                            on_hand_base=batch.on_hand_base,
-                            reserved_base=batch.reserved_base,
-                            expiry_date=batch.expiry_date,
-                            is_quarantined=batch.is_quarantined,
-                        )
-                    )
-        self._s.flush()
+        seed_fixture_into_session(self._s, fixture_id)

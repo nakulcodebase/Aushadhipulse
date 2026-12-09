@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from app.domain.governance import (
     TransferStatus,
     approve_break_glass,
     approve_transfer,
+    check_hard_transfer_invariants,
     check_segregation_of_duties,
     dispatch_transfer,
     donor_confirm_transfer,
@@ -150,3 +152,151 @@ def test_sod_property_never_allows_self_approval(
             check_segregation_of_duties(actor, proposer_id)
     else:
         check_segregation_of_duties(actor, proposer_id)
+
+
+@pytest.mark.unit
+def test_toctou_hard_invariants_and_invalid_transitions() -> None:
+    """Exercise every TOCTOU failure code and state-machine role/status guard."""
+    t0, pos, batch, prop = _sample_state()
+    pending = submit_for_approval(prop, t0)
+    approver = ActorContext(uuid4(), "approver_reg", Role.REGIONAL_APPROVER, None, "SHIVPURI")
+    mgr_b = ActorContext(
+        uuid4(), "manager_b", Role.FACILITY_MANAGER, prop.from_facility_id, "SHIVPURI"
+    )
+    pharm_a = ActorContext(
+        uuid4(), "pharmacist_a", Role.PHARMACIST, prop.to_facility_id, "SHIVPURI"
+    )
+
+    # Individual TOCTOU invariant checks
+    assert check_hard_transfer_invariants(
+        pending, pos, batch, 60.0, 149, 14, 0.95, t0 + timedelta(hours=5), False
+    ) == (False, "PROPOSAL_TTL_EXPIRED")
+    assert check_hard_transfer_invariants(
+        pending, replace(pos, outbound_frozen=True), batch, 60.0, 149, 14, 0.95, t0, False
+    ) == (False, "DONOR_LOW_CONFIDENCE_OR_FROZEN")
+    assert check_hard_transfer_invariants(
+        pending, pos, replace(batch, is_quarantined=True), 60.0, 149, 14, 0.95, t0, False
+    ) == (False, "BATCH_QUARANTINED")
+    assert check_hard_transfer_invariants(
+        pending, pos, replace(batch, expiry_date=t0.date()), 60.0, 149, 14, 0.95, t0, False
+    ) == (False, "BATCH_EXPIRED")
+    assert check_hard_transfer_invariants(
+        pending, pos, replace(batch, reserved_base=500), 60.0, 149, 14, 0.95, t0, True
+    ) == (False, "INSUFFICIENT_UNRESERVED_BATCH_ATP")
+    assert check_hard_transfer_invariants(
+        pending, pos, replace(batch, on_hand_base=500), 60.0, 149, 14, 0.95, t0, False
+    ) == (False, "INSUFFICIENT_BATCH_ON_HAND")
+    assert check_hard_transfer_invariants(
+        pending, replace(pos, on_hand_base=800), batch, 60.0, 149, 14, 0.95, t0, False
+    ) == (False, "DONOR_ATP_BELOW_SAFETY_RESERVE")
+
+    # Standard approval returns EXPIRED when TOCTOU fails; raises on bad role or status
+    expired = approve_transfer(
+        pending, approver, replace(pos, outbound_frozen=True), batch, 60.0, 149, 14, 0.95, t0
+    )
+    assert expired.status is TransferStatus.EXPIRED
+    with pytest.raises(GovernanceViolation):
+        submit_for_approval(pending, t0)
+    with pytest.raises(GovernanceViolation):
+        approve_transfer(prop, approver, pos, batch, 60.0, 149, 14, 0.95, t0)
+    with pytest.raises(GovernanceViolation):
+        approve_transfer(pending, mgr_b, pos, batch, 60.0, 149, 14, 0.95, t0)
+    with pytest.raises(GovernanceViolation):
+        donor_confirm_transfer(pending, pharm_a)
+    with pytest.raises(GovernanceViolation):
+        dispatch_transfer(pending, mgr_b, pos, batch, 60.0, 149, 14, 0.95, t0)
+    with pytest.raises(GovernanceViolation):
+        receive_transfer(pending, pharm_a, 10)
+
+    approved = approve_transfer(pending, approver, pos, batch, 60.0, 149, 14, 0.95, t0)
+    with pytest.raises(GovernanceViolation):
+        donor_confirm_transfer(approved, pharm_a)
+    confirmed = donor_confirm_transfer(
+        approved, ActorContext(uuid4(), "pb", Role.PHARMACIST, prop.from_facility_id, "SHIVPURI")
+    )
+    with pytest.raises(GovernanceViolation):
+        dispatch_transfer(confirmed, approver, pos, batch, 60.0, 149, 14, 0.95, t0)
+    disp_expired = dispatch_transfer(
+        confirmed, mgr_b, replace(pos, outbound_frozen=True), batch, 60.0, 149, 14, 0.95, t0
+    )
+    assert disp_expired.status is TransferStatus.EXPIRED
+    dispatched = dispatch_transfer(confirmed, mgr_b, pos, batch, 60.0, 149, 14, 0.95, t0)
+    with pytest.raises(GovernanceViolation):
+        receive_transfer(dispatched, mgr_b, 10)
+    with pytest.raises(GovernanceViolation):
+        receive_transfer(dispatched, pharm_a, prop.quantity_base + 1)
+    assert (
+        receive_transfer(dispatched, pharm_a, prop.quantity_base).status is TransferStatus.RECEIVED
+    )
+
+
+@pytest.mark.unit
+def test_break_glass_validation_edges() -> None:
+    """Verify Vital-only, distinct-cosigner, justification length, and TOCTOU edges."""
+    t0, pos, batch, prop = _sample_state()
+    pending = submit_for_approval(prop, t0)
+    mgr_b = ActorContext(
+        uuid4(), "manager_b", Role.FACILITY_MANAGER, prop.from_facility_id, "SHIVPURI"
+    )
+    approver = ActorContext(uuid4(), "approver_reg", Role.REGIONAL_APPROVER, None, "SHIVPURI")
+
+    with pytest.raises(GovernanceViolation, match="PENDING_APPROVAL"):
+        approve_break_glass(
+            prop,
+            mgr_b,
+            approver,
+            "Urgent outage override reason",
+            pos,
+            batch,
+            60.0,
+            149,
+            14,
+            0.95,
+            t0,
+        )
+    with pytest.raises(GovernanceViolation, match="Vital"):
+        approve_break_glass(
+            replace(pending, ven_class=VenClass.N),
+            mgr_b,
+            approver,
+            "Urgent outage override reason",
+            pos,
+            batch,
+            60.0,
+            149,
+            14,
+            0.95,
+            t0,
+        )
+    with pytest.raises(GovernanceViolation, match="distinct"):
+        approve_break_glass(
+            pending,
+            mgr_b,
+            mgr_b,
+            "Urgent outage override reason",
+            pos,
+            batch,
+            60.0,
+            149,
+            14,
+            0.95,
+            t0,
+        )
+    with pytest.raises(GovernanceViolation, match="justification"):
+        approve_break_glass(
+            pending, mgr_b, approver, "short", pos, batch, 60.0, 149, 14, 0.95, t0
+        )
+    expired_bg = approve_break_glass(
+        pending,
+        mgr_b,
+        approver,
+        "Critical Vital stockout during outage",
+        replace(pos, outbound_frozen=True),
+        batch,
+        60.0,
+        149,
+        14,
+        0.95,
+        t0,
+    )
+    assert expired_bg.status is TransferStatus.EXPIRED

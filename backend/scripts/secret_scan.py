@@ -45,9 +45,11 @@ def main() -> int:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for label, pat in PATTERNS:
-            for m in pat.finditer(text):
-                findings.append(f"{rel}: matched {label}: {m.group(0)[:24]}...")
+        findings.extend(
+            f"{rel}: matched {label}: {m.group(0)[:24]}..."
+            for label, pat in PATTERNS
+            for m in pat.finditer(text)
+        )
 
     if findings:
         for f in findings:

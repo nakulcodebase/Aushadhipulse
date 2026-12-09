@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
-from datetime import timedelta
+from dataclasses import asdict, replace
+from datetime import date, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -17,6 +17,11 @@ from app.application.errors import (
     RateLimitedError,
     UnprocessableError,
 )
+from app.application.evidence_mapper import (
+    build_risk_summary_row,
+    build_transfer_evidence,
+    render_narrative_from_json,
+)
 from app.application.ports import (
     RiskSummaryRow,
     StoredProcurementProposal,
@@ -28,18 +33,12 @@ from app.application.security import (
     generate_single_use_approval_code,
     hash_token,
     verify_constant_time,
+    verify_password,
     verify_webauthn_p256_assertion,
 )
 from app.domain.expiry import simulate_fefo_expiry
 from app.domain.explanations import (
-    AffectedBatchInfo,
-    AffectedEntities,
-    DataCaveat,
     ExplanationEvidence,
-    ExplanationWhy,
-    FeatureAttribution,
-    QuantifiedImpactRange,
-    RecommendedActionInfo,
     render_deterministic_narrative,
     verify_llm_narrative,
 )
@@ -59,14 +58,19 @@ from app.domain.governance import (
 )
 from app.domain.lead_time import LeadTimeStats
 from app.domain.ledger import (
+    InventoryBatch,
     LedgerEvent,
     MovementType,
+    StockPosition,
     apply_ledger_event,
     release_batch_reservation,
     reserve_batch_stock,
 )
+from app.domain.master_data import Facility, Medicine
 from app.domain.optimizer import (
+    CandidateTransfer,
     FacilityMedicineState,
+    TwoStageOptimizationResult,
     run_two_stage_optimization,
 )
 from app.domain.ports.clock import Clock
@@ -91,25 +95,146 @@ class SupplyService:
         self._solver = solver
         self._ed25519_seed = ed25519_seed_b64
 
+    def _audit(
+        self,
+        actor: ActorContext,
+        action: str,
+        entity_type: str,
+        entity_id: UUID,
+        payload: dict[str, Any],
+        now: datetime,
+        severity: str = "INFO",
+    ) -> None:
+        self._repo.append_audit_entry(
+            actor_id=actor.id,
+            actor_role=actor.role.value,
+            action=action,
+            severity=severity,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            payload_dict=payload,
+            now=now,
+            ed25519_seed_b64=self._ed25519_seed,
+        )
+
+    def _require_transfer_and_auth(
+        self,
+        actor: ActorContext,
+        transfer_id: UUID,
+        action: Action,
+        *,
+        scope_recipient: bool = False,
+    ) -> tuple[TransferProposal, str]:
+        found = self._repo.get_transfer(transfer_id)
+        if found is None:
+            raise NotFoundError("TRANSFER_NOT_FOUND", "Transfer proposal not found.")
+        prop, ev_json = found
+        fac_id = prop.to_facility_id if scope_recipient else prop.from_facility_id
+        fac = self._repo.get_facility(fac_id)
+        resource = ResourceContext(
+            region=fac.region if fac else None,
+            to_facility_id=prop.to_facility_id if scope_recipient else None,
+            from_facility_id=None if scope_recipient else prop.from_facility_id,
+        )
+        authorize(actor, action, resource)
+        return prop, ev_json
+
+    def _require_source_inventory(
+        self, prop: TransferProposal
+    ) -> tuple[StockPosition, InventoryBatch, Medicine, float, int, float]:
+        pos = self._repo.get_stock_position(prop.from_facility_id, prop.medicine_id)
+        batch = self._repo.get_batch(prop.batch_id)
+        med = self._repo.get_medicine(prop.medicine_id)
+        if pos is None or batch is None or med is None:
+            raise NotFoundError("INVENTORY_NOT_FOUND", "Source inventory missing.")
+        daily_demand, safety_stock, confidence, _ = self._repo.get_position_meta(
+            prop.from_facility_id, prop.medicine_id
+        )
+        return pos, batch, med, daily_demand, safety_stock, confidence
+
+    def _collect_states_by_medicine(
+        self,
+        facilities: tuple[Facility, ...],
+        medicines: tuple[Medicine, ...],
+        today: date,
+        *,
+        include_fefo: bool,
+    ) -> tuple[dict[UUID, tuple[FacilityMedicineState, ...]], list[RiskSummaryRow]]:
+        fixture_id = self._repo.get_active_fixture_id()
+        states_by_med: dict[UUID, tuple[FacilityMedicineState, ...]] = {}
+        summary_rows: list[RiskSummaryRow] = []
+
+        for med in medicines:
+            st_list: list[FacilityMedicineState] = []
+            for fac in facilities:
+                pos = self._repo.get_stock_position(fac.id, med.id)
+                if pos is None:
+                    continue
+                d_dem, s_stock, conf, _ = self._repo.get_position_meta(fac.id, med.id)
+                batches = self._repo.list_batches(fac.id, med.id)
+                proj_map: dict[UUID, float] = {}
+                if include_fefo:
+                    fefo = simulate_fefo_expiry(
+                        fac.id, med.id, batches, d_dem, today, med.horizon_days, med.unit_cost
+                    )
+                    proj_map = {
+                        bp.batch_id: bp.projected_expired_base
+                        for bp in fefo.batch_projections
+                        if bp.projected_expired_base > 0.0
+                    }
+                    summary_rows.append(
+                        build_risk_summary_row(
+                            fixture_id=fixture_id,
+                            facility=fac,
+                            medicine=med,
+                            pos=pos,
+                            daily_demand=d_dem,
+                            safety_stock=s_stock,
+                            confidence=conf,
+                            fefo=fefo,
+                        )
+                    )
+                st_list.append(
+                    FacilityMedicineState(
+                        facility=fac,
+                        position=pos,
+                        batches=batches,
+                        daily_demand=d_dem,
+                        safety_stock=s_stock,
+                        confidence=conf,
+                        projected_expiry_by_batch=proj_map,
+                    )
+                )
+            states_by_med[med.id] = tuple(st_list)
+        return states_by_med, summary_rows
+
+    def _resolve_proposer_id(self, facility: Facility | None, actor: ActorContext) -> UUID:
+        if facility is not None and "-" in facility.code:
+            mgr = self._repo.get_user_by_username(f"manager_{facility.code.split('-')[1].lower()}")
+            if mgr is not None:
+                return mgr.id
+        fallback_mgr = self._repo.get_user_by_username("manager_a")
+        if fallback_mgr is not None:
+            return fallback_mgr.id
+        actor_in_db = self._repo.get_user_by_id(actor.id)
+        return actor_in_db.id if actor_in_db is not None else actor.id
+
     def switch_fixture(self, actor: ActorContext, fixture_id: str) -> dict[str, Any]:
         """Switch between Fixture A and Fixture B simulated scenarios."""
         authorize(actor, Action.SWITCH_FIXTURE, ResourceContext(region=actor.region))
         if fixture_id not in {"problem_statement_xyz", "operational_multibatch"}:
             raise UnprocessableError("UNKNOWN_FIXTURE", f"Unknown fixture_id: {fixture_id}")
         now = self._clock.now()
-        self._repo.load_fixture_into_db(fixture_id, actor.id, now)
+        self._repo.load_fixture_into_db(fixture_id)
         self._repo.set_active_fixture_id(fixture_id, now)
         result = self.recompute_intelligence(actor, force_full=True)
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action="SWITCH_FIXTURE",
-            severity="INFO",
-            entity_type="FIXTURE",
-            entity_id=UUID("00000000-0000-0000-0000-000000000001"),
-            payload_dict={"fixture_id": fixture_id},
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
+        self._audit(
+            actor,
+            "SWITCH_FIXTURE",
+            "FIXTURE",
+            UUID("00000000-0000-0000-0000-000000000001"),
+            {"fixture_id": fixture_id},
+            now,
         )
         self._repo.commit()
         return {"fixture_id": fixture_id, **result}
@@ -145,11 +270,6 @@ class SupplyService:
         if fac_filter is not None:
             procurement = tuple(p for p in procurement if p.facility_id == fac_filter)
 
-        critical_count = sum(1 for r in rows if r.risk_level == "CRITICAL")
-        total_wastage_inr = round(sum(r.projected_wastage_inr for r in rows), 2)
-        pending_count = sum(1 for t, _ in transfers if t.status is TransferStatus.PENDING_APPROVAL)
-        savings_inr = round(sum(p.savings_inr for p in procurement), 2)
-
         next_cursor = None
         if len(rows) == limit:
             last = rows[-1]
@@ -158,14 +278,15 @@ class SupplyService:
                 "facility_id": str(last.facility_id),
                 "medicine_id": str(last.medicine_id),
             }
-
         return {
             "fixture_id": fixture_id,
             "kpis": {
-                "critical_series_count": critical_count,
-                "projected_wastage_inr": total_wastage_inr,
-                "pending_transfers_count": pending_count,
-                "procurement_savings_inr": savings_inr,
+                "critical_series_count": sum(1 for r in rows if r.risk_level == "CRITICAL"),
+                "projected_wastage_inr": round(sum(r.projected_wastage_inr for r in rows), 2),
+                "pending_transfers_count": sum(
+                    1 for t, _ in transfers if t.status is TransferStatus.PENDING_APPROVAL
+                ),
+                "procurement_savings_inr": round(sum(p.savings_inr for p in procurement), 2),
             },
             "items": [asdict(r) for r in rows],
             "next_cursor": next_cursor,
@@ -181,11 +302,14 @@ class SupplyService:
             else None
         )
         rows = self._repo.list_risk_summaries(fixture_id, fac_filter, None, None, None, 200)
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            ev_dict = json.loads(r.evidence_json) if r.evidence_json else {}
-            out.append({**asdict(r), "evidence": ev_dict, "lang": lang})
-        return out
+        return [
+            {
+                **asdict(r),
+                "evidence": json.loads(r.evidence_json) if r.evidence_json else {},
+                "lang": lang,
+            }
+            for r in rows
+        ]
 
     def get_expiries(self, actor: ActorContext) -> list[dict[str, Any]]:
         """Return batch-level FEFO expiry projections and rescue directives."""
@@ -204,13 +328,7 @@ class SupplyService:
                     continue
                 daily_demand, _, _, _ = self._repo.get_position_meta(fac.id, med.id)
                 fefo = simulate_fefo_expiry(
-                    fac.id,
-                    med.id,
-                    batches,
-                    daily_demand,
-                    today,
-                    med.horizon_days,
-                    med.unit_cost,
+                    fac.id, med.id, batches, daily_demand, today, med.horizon_days, med.unit_cost
                 )
                 results.append(
                     {
@@ -241,129 +359,18 @@ class SupplyService:
                 )
         return results
 
-    def recompute_intelligence(
-        self, actor: ActorContext, force_full: bool = False
-    ) -> dict[str, Any]:
-        """Run FEFO + Two-Stage MILP + Transfer-Before-Buy Knapsack and refresh read models."""
-        authorize(actor, Action.RUN_RECOMPUTE, ResourceContext(region=actor.region))
-        now = self._clock.now()
-        today = now.date()
-        fixture_id = self._repo.get_active_fixture_id()
-        facilities = self._repo.list_facilities()
-        fac_by_id = {f.id: f for f in facilities}
-        medicines = self._repo.list_medicines()
-        lanes = self._repo.list_lanes()
-        relays = self._repo.list_relay_corridors()
-        routes = self._repo.list_routes()
-
-        states_by_med: dict[UUID, tuple[FacilityMedicineState, ...]] = {}
-        summary_rows: list[RiskSummaryRow] = []
-
-        for med in medicines:
-            st_list: list[FacilityMedicineState] = []
-            for fac in facilities:
-                pos = self._repo.get_stock_position(fac.id, med.id)
-                if pos is None:
-                    continue
-                daily_demand, safety_stock, confidence, _is_dirty = self._repo.get_position_meta(
-                    fac.id, med.id
-                )
-                batches = self._repo.list_batches(fac.id, med.id)
-                fefo = simulate_fefo_expiry(
-                    fac.id, med.id, batches, daily_demand, today, med.horizon_days, med.unit_cost
-                )
-                proj_map = {
-                    bp.batch_id: bp.projected_expired_base
-                    for bp in fefo.batch_projections
-                    if bp.projected_expired_base > 0.0
-                }
-                st_list.append(
-                    FacilityMedicineState(
-                        facility=fac,
-                        position=pos,
-                        batches=batches,
-                        daily_demand=daily_demand,
-                        safety_stock=safety_stock,
-                        confidence=confidence,
-                        projected_expiry_by_batch=proj_map,
-                    )
-                )
-                dos_p50 = round(pos.on_hand_base / max(0.05, daily_demand), 2)
-                dos_p10 = round(dos_p50 * 0.80, 2)
-                dos_p90 = round(dos_p50 * 1.25, 2)
-                risk_level = (
-                    "CRITICAL"
-                    if dos_p50 < 5.0
-                    else ("WARNING" if dos_p50 < float(med.horizon_days) else "HEALTHY")
-                )
-                need_h = daily_demand * med.horizon_days + float(safety_stock)
-                ratio = pos.on_hand_base / max(1.0, need_h)
-                p_stockout = min(0.99, max(0.02, round(1.0 - ratio, 2)))
-                risk_score = round(
-                    med.ven_class.weight * p_stockout * 100.0 + fefo.total_wastage_value_inr * 0.05,
-                    2,
-                )
-                summary_rows.append(
-                    RiskSummaryRow(
-                        fixture_id=fixture_id,
-                        facility_id=fac.id,
-                        medicine_id=med.id,
-                        facility_code=fac.code,
-                        facility_name=fac.name,
-                        medicine_sku=med.sku,
-                        medicine_name=med.name,
-                        ven_class=med.ven_class.value,
-                        on_hand_base=pos.on_hand_base,
-                        daily_demand_p50=daily_demand,
-                        dos_p10=dos_p10,
-                        dos_p50=dos_p50,
-                        dos_p90=dos_p90,
-                        stockout_probability=p_stockout,
-                        risk_level=risk_level,
-                        risk_score=risk_score,
-                        projected_wastage_units=fefo.total_projected_expired_base,
-                        projected_wastage_inr=fefo.total_wastage_value_inr,
-                        confidence=confidence,
-                        outbound_frozen=pos.outbound_frozen or confidence < 0.60,
-                        evidence_json=json.dumps(
-                            {
-                                "schema_version": "1.0",
-                                "why": {
-                                    "primary_driver": (
-                                        "LOW_DOS_STOCKOUT_RISK"
-                                        if risk_level == "CRITICAL"
-                                        else "EXPIRY_OR_BUFFER_WATCH"
-                                    ),
-                                    "summary_code": risk_level,
-                                    "feature_attributions": [
-                                        {
-                                            "feature": "daily_demand_p50",
-                                            "contribution_units_per_day": daily_demand,
-                                            "method": "MILP_BASELINE",
-                                        }
-                                    ],
-                                },
-                            }
-                        ),
-                    )
-                )
-            states_by_med[med.id] = tuple(st_list)
-
-        self._repo.replace_risk_summaries(fixture_id, tuple(summary_rows))
-
-        opt = run_two_stage_optimization(
-            medicines=medicines,
-            states_by_med=states_by_med,
-            direct_lanes=lanes,
-            relay_corridors=relays,
-            routes=routes,
-            facilities_by_id=fac_by_id,
-            today=today,
-            solver=self._solver,
-        )
-
-        # Build ExplanationEvidence for newly computed candidate transfers if none exist yet
-        existing_transfers = self._repo.list_transfers(fixture_id)
+    def _persist_transfer_proposals(
+        self,
+        *,
+        fixture_id: str,
+        medicines: tuple[Medicine, ...],
+        opt: TwoStageOptimizationResult,
+        states_by_med: dict[UUID, tuple[FacilityMedicineState, ...]],
+        fac_by_id: dict[UUID, Facility],
+        actor: ActorContext,
+        now: datetime,
+        force_full: bool,
+    ) -> tuple[int, dict[tuple[UUID, UUID], int]]:
         closed_states = {
             TransferStatus.EXPIRED,
             TransferStatus.REJECTED,
@@ -371,189 +378,109 @@ class SupplyService:
         }
         existing_keys = {
             (t.medicine_id, t.from_facility_id, t.to_facility_id, t.batch_id)
-            for t, _ in existing_transfers
+            for t, _ in self._repo.list_transfers(fixture_id)
             if t.status not in closed_states
         }
-
         inbound_by_fac_med: dict[tuple[UUID, UUID], int] = {}
         created_transfers = 0
+
         for med in medicines:
             s1 = opt.stage1_by_medicine.get(med.id)
             if s1 is None:
                 continue
             med_states = {s.facility.id: s for s in states_by_med.get(med.id, ())}
             for tr in s1.transfers:
-                inbound_by_fac_med[(tr.to_facility_id, med.id)] = (
-                    inbound_by_fac_med.get((tr.to_facility_id, med.id), 0) + tr.quantity_base
-                )
-                key = (med.id, tr.from_facility_id, tr.to_facility_id, tr.batch_id)
-                if not force_full and key in existing_keys:
-                    continue
-                donor_st = med_states[tr.from_facility_id]
-                dest_st = med_states[tr.to_facility_id]
-                batch = next(b for b in donor_st.batches if b.id == tr.batch_id)
-                dos_b = round(dest_st.position.on_hand_base / max(0.05, dest_st.daily_demand), 1)
-                dos_a = round(
-                    (dest_st.position.on_hand_base + tr.quantity_base)
-                    / max(0.05, dest_st.daily_demand),
-                    1,
-                )
-                wastage_before = sum(donor_st.projected_expiry_by_batch.values())
-                wastage_after = max(0.0, wastage_before - tr.donor_wastage_saved_units)
-                saved_inr = round(tr.donor_wastage_saved_units * med.unit_cost, 2)
-                relay_fac = (
-                    fac_by_id[tr.via_relay_facility_id] if tr.via_relay_facility_id else None
-                )
-                corridor_str = (
-                    f"{donor_st.facility.code} -> {relay_fac.code} -> {dest_st.facility.code} "
-                    f"({tr.distance_km:.0f} km, {tr.transit_days}d transit)"
-                    if relay_fac
-                    else f"{donor_st.facility.code} -> {dest_st.facility.code} "
-                    f"({tr.distance_km:.0f} km, {tr.transit_days}d transit)"
-                )
-                ev = ExplanationEvidence(
-                    schema_version="1.0",
-                    why=ExplanationWhy(
-                        primary_driver=(
-                            "LEAD_TIME_BREACH_WITH_EXPIRY_RESCUE"
-                            if tr.donor_wastage_saved_units > 0
-                            else "LEAD_TIME_STOCKOUT_MITIGATION"
-                        ),
-                        summary_code="OPTIMAL_TWO_STAGE_MILP",
-                        feature_attributions=(
-                            FeatureAttribution(
-                                "recipient_daily_demand",
-                                "MILP",
-                                contribution_units_per_day=dest_st.daily_demand,
-                            ),
-                            FeatureAttribution(
-                                f"donor_batch_{batch.batch_number}_days_to_expiry",
-                                "FEFO_SIM",
-                                value=(batch.expiry_date - today).days,
-                            ),
-                        ),
-                    ),
-                    affected_entities=AffectedEntities(
-                        medicine={
-                            "id": med.sku,
-                            "sku": med.sku,
-                            "name": med.name,
-                            "ven_class": med.ven_class.value,
-                        },
-                        recipient_facility={
-                            "id": dest_st.facility.code,
-                            "name": dest_st.facility.name,
-                        },
-                        donor_facility={
-                            "id": donor_st.facility.code,
-                            "name": donor_st.facility.name,
-                        },
-                        relay_facility=(
-                            {"id": relay_fac.code, "name": relay_fac.name} if relay_fac else None
-                        ),
-                        batches=(
-                            AffectedBatchInfo(
-                                batch.batch_number, tr.quantity_base, batch.expiry_date.isoformat()
-                            ),
-                        ),
-                    ),
-                    recommended_action=RecommendedActionInfo(
-                        action_type="INTER_FACILITY_TRANSFER",
-                        quantity_base=tr.quantity_base,
-                        quantity_display=med.format_quantity(tr.quantity_base),
-                        corridor=corridor_str,
-                    ),
-                    quantified_impact_range=QuantifiedImpactRange(
-                        recipient_dos_before=(round(dos_b * 0.8, 1), round(dos_b * 1.25, 1)),
-                        recipient_dos_after=(round(dos_a * 0.8, 1), round(dos_a * 1.25, 1)),
-                        stockout_probability_before=0.94 if dos_b < 5.0 else 0.45,
-                        stockout_probability_after=0.08,
-                        donor_wastage_units_before=wastage_before,
-                        donor_wastage_units_after=wastage_after,
-                        wastage_value_saved_inr=saved_inr,
-                    ),
-                    data_caveats=(),
-                )
-                # Default proposer is donor facility manager when seeded/recomputed
-                donor_mgr = self._repo.get_user_by_username(
-                    f"manager_{donor_st.facility.code.split('-')[1].lower()}"
-                )
-                proposer_id = donor_mgr.id if donor_mgr else actor.id
-                from dataclasses import replace
-
-                pos_locked, batches_locked = reserve_batch_stock(
-                    donor_st.position, donor_st.batches, batch.id, tr.quantity_base
-                )
-                med_states[tr.from_facility_id] = replace(
-                    donor_st, position=pos_locked, batches=batches_locked
-                )
-                self._repo.save_stock_position(
-                    pos_locked,
-                    donor_st.daily_demand,
-                    donor_st.safety_stock,
-                    donor_st.confidence,
-                    False,
-                )
-                for b in batches_locked:
-                    self._repo.save_batch(b)
-
-                prop = TransferProposal(
-                    id=uuid4(),
-                    fixture_id=fixture_id,
-                    medicine_id=med.id,
-                    from_facility_id=tr.from_facility_id,
-                    via_relay_facility_id=tr.via_relay_facility_id,
-                    relay_corridor_id=tr.relay_corridor_id,
-                    to_facility_id=tr.to_facility_id,
-                    batch_id=tr.batch_id,
-                    quantity_base=tr.quantity_base,
-                    received_qty_base=0,
-                    status=TransferStatus.PENDING_APPROVAL,
-                    source_stock_version=pos_locked.stock_version,
-                    model_version="milp-highs-v1",
-                    ven_class=med.ven_class,
-                    proposed_by=proposer_id,
-                    expires_at=now + timedelta(hours=med.ven_class.approval_ttl_hours),
-                )
-                self._repo.save_transfer(prop, json.dumps(ev.to_dict()), now)
-                created_transfers += 1
-
-        # Transfer-Before-Buy Procurement Knapsack
-        proc_candidates: list[ProcurementCandidate] = []
-        for med in medicines:
-            for st in states_by_med.get(med.id, ()):
-                offset = inbound_by_fac_med.get((st.facility.id, med.id), 0)
-                proc_candidates.append(
-                    ProcurementCandidate(
-                        facility_id=st.facility.id,
-                        medicine=med,
-                        on_hand_base=st.position.on_hand_base,
-                        in_transit_base=st.position.in_transit_base,
-                        inbound_transfer_offset=offset,
-                        daily_demand=st.daily_demand,
-                        safety_stock=st.safety_stock,
-                        stockout_probability=0.9,
+                key = (tr.to_facility_id, med.id)
+                inbound_by_fac_med[key] = inbound_by_fac_med.get(key, 0) + tr.quantity_base
+                dedup_key = (med.id, tr.from_facility_id, tr.to_facility_id, tr.batch_id)
+                if force_full or dedup_key not in existing_keys:
+                    self._persist_single_transfer(
+                        fixture_id, med, tr, med_states, fac_by_id, actor, now
                     )
-                )
-        proc_recs = plan_transfer_before_buy_knapsack(tuple(proc_candidates), 100000.0)
-        fallback_mgr = self._repo.get_user_by_username("manager_a")
-        actor_in_db = self._repo.get_user_by_id(actor.id)
+                    created_transfers += 1
+        return created_transfers, inbound_by_fac_med
+
+    def _persist_single_transfer(
+        self,
+        fixture_id: str,
+        med: Medicine,
+        tr: CandidateTransfer,
+        med_states: dict[UUID, FacilityMedicineState],
+        fac_by_id: dict[UUID, Facility],
+        actor: ActorContext,
+        now: datetime,
+    ) -> None:
+        donor_st = med_states[tr.from_facility_id]
+        dest_st = med_states[tr.to_facility_id]
+        batch = next(b for b in donor_st.batches if b.id == tr.batch_id)
+        relay_fac = fac_by_id[tr.via_relay_facility_id] if tr.via_relay_facility_id else None
+        ev = build_transfer_evidence(
+            med=med,
+            transfer=tr,
+            donor_st=donor_st,
+            dest_st=dest_st,
+            batch=batch,
+            relay_fac=relay_fac,
+            today=now.date(),
+        )
+        pos_locked, batches_locked = reserve_batch_stock(
+            donor_st.position, donor_st.batches, batch.id, tr.quantity_base
+        )
+        med_states[tr.from_facility_id] = replace(
+            donor_st, position=pos_locked, batches=batches_locked
+        )
+        self._repo.save_stock_position(
+            pos_locked, donor_st.daily_demand, donor_st.safety_stock, donor_st.confidence, False
+        )
+        for b in batches_locked:
+            self._repo.save_batch(b)
+
+        prop = TransferProposal(
+            id=uuid4(),
+            fixture_id=fixture_id,
+            medicine_id=med.id,
+            from_facility_id=tr.from_facility_id,
+            via_relay_facility_id=tr.via_relay_facility_id,
+            relay_corridor_id=tr.relay_corridor_id,
+            to_facility_id=tr.to_facility_id,
+            batch_id=tr.batch_id,
+            quantity_base=tr.quantity_base,
+            received_qty_base=0,
+            status=TransferStatus.PENDING_APPROVAL,
+            source_stock_version=pos_locked.stock_version,
+            model_version="milp-highs-v1",
+            ven_class=med.ven_class,
+            proposed_by=self._resolve_proposer_id(donor_st.facility, actor),
+            expires_at=now + timedelta(hours=med.ven_class.approval_ttl_hours),
+        )
+        self._repo.save_transfer(prop, json.dumps(ev.to_dict()), now)
+
+    def _persist_procurement_proposals(
+        self,
+        *,
+        fixture_id: str,
+        medicines: tuple[Medicine, ...],
+        states_by_med: dict[UUID, tuple[FacilityMedicineState, ...]],
+        inbound_by_fac_med: dict[tuple[UUID, UUID], int],
+        fac_by_id: dict[UUID, Facility],
+        actor: ActorContext,
+    ) -> int:
+        candidates = [
+            ProcurementCandidate(
+                facility_id=st.facility.id,
+                medicine=med,
+                on_hand_base=st.position.on_hand_base,
+                in_transit_base=st.position.in_transit_base,
+                inbound_transfer_offset=inbound_by_fac_med.get((st.facility.id, med.id), 0),
+                daily_demand=st.daily_demand,
+                safety_stock=st.safety_stock,
+                stockout_probability=0.9,
+            )
+            for med in medicines
+            for st in states_by_med.get(med.id, ())
+        ]
+        proc_recs = plan_transfer_before_buy_knapsack(tuple(candidates), 100000.0)
         for rec in proc_recs:
-            proc_fac = fac_by_id.get(rec.facility_id)
-            fac_mgr = (
-                self._repo.get_user_by_username(f"manager_{proc_fac.code.split('-')[1].lower()}")
-                if proc_fac is not None and "-" in proc_fac.code
-                else None
-            )
-            proc_proposer = (
-                fac_mgr.id
-                if fac_mgr is not None
-                else (
-                    fallback_mgr.id
-                    if fallback_mgr is not None
-                    else (actor_in_db.id if actor_in_db is not None else actor.id)
-                )
-            )
             self._repo.save_procurement(
                 StoredProcurementProposal(
                     id=uuid4(),
@@ -566,16 +493,62 @@ class SupplyService:
                     savings_inr=rec.procurement_savings_inr,
                     status=ProcurementStatus.PENDING_APPROVAL,
                     source_stock_version=1,
-                    proposed_by=proc_proposer,
+                    proposed_by=self._resolve_proposer_id(fac_by_id.get(rec.facility_id), actor),
                     approved_by=None,
                     evidence_json=json.dumps(asdict(rec), default=str),
                 )
             )
+        return len(proc_recs)
+
+    def recompute_intelligence(
+        self, actor: ActorContext, force_full: bool = False
+    ) -> dict[str, Any]:
+        """Run FEFO + Two-Stage MILP + Transfer-Before-Buy Knapsack and refresh read models."""
+        authorize(actor, Action.RUN_RECOMPUTE, ResourceContext(region=actor.region))
+        now = self._clock.now()
+        fixture_id = self._repo.get_active_fixture_id()
+        facilities = self._repo.list_facilities()
+        fac_by_id = {f.id: f for f in facilities}
+        medicines = self._repo.list_medicines()
+
+        states_by_med, summary_rows = self._collect_states_by_medicine(
+            facilities, medicines, now.date(), include_fefo=True
+        )
+        self._repo.replace_risk_summaries(fixture_id, tuple(summary_rows))
+
+        opt = run_two_stage_optimization(
+            medicines=medicines,
+            states_by_med=states_by_med,
+            direct_lanes=self._repo.list_lanes(),
+            relay_corridors=self._repo.list_relay_corridors(),
+            routes=self._repo.list_routes(),
+            facilities_by_id=fac_by_id,
+            today=now.date(),
+            solver=self._solver,
+        )
+        created_transfers, inbound = self._persist_transfer_proposals(
+            fixture_id=fixture_id,
+            medicines=medicines,
+            opt=opt,
+            states_by_med=states_by_med,
+            fac_by_id=fac_by_id,
+            actor=actor,
+            now=now,
+            force_full=force_full,
+        )
+        created_procurement = self._persist_procurement_proposals(
+            fixture_id=fixture_id,
+            medicines=medicines,
+            states_by_med=states_by_med,
+            inbound_by_fac_med=inbound,
+            fac_by_id=fac_by_id,
+            actor=actor,
+        )
         self._repo.commit()
         return {
             "summary_rows": len(summary_rows),
             "transfers_created": created_transfers,
-            "procurement_created": len(proc_recs),
+            "procurement_created": created_procurement,
         }
 
     def record_ledger_event(
@@ -641,21 +614,19 @@ class SupplyService:
         )
         for b in new_batches:
             self._repo.save_batch(b)
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action=f"LEDGER_{movement_type.value}",
-            severity="WARNING" if recorded_ev.is_negative_collision else "INFO",
-            entity_type="STOCK_POSITION",
-            entity_id=medicine_id,
-            payload_dict={
+        self._audit(
+            actor,
+            f"LEDGER_{movement_type.value}",
+            "STOCK_POSITION",
+            medicine_id,
+            {
                 "facility_id": str(facility_id),
                 "delta": quantity_delta_base,
                 "stock_version": new_pos.stock_version,
                 "negative_collision": recorded_ev.is_negative_collision,
             },
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
+            now,
+            severity="WARNING" if recorded_ev.is_negative_collision else "INFO",
         )
         resp = {
             "event_id": str(recorded_ev.id),
@@ -685,108 +656,43 @@ class SupplyService:
             )
         facs = {f.id: f for f in self._repo.list_facilities()}
         meds = {m.id: m for m in self._repo.list_medicines()}
-        out: list[dict[str, Any]] = []
-        for prop, ev_json in items:
-            ev_raw = json.loads(ev_json) if ev_json else {}
-            narrative = self._render_narrative_from_json(ev_raw, lang)
-            from_fac = facs.get(prop.from_facility_id)
-            to_fac = facs.get(prop.to_facility_id)
-            med = meds.get(prop.medicine_id)
-            out.append(
-                {
-                    "id": str(prop.id),
-                    "fixture_id": prop.fixture_id,
-                    "medicine_id": str(prop.medicine_id),
-                    "medicine_sku": med.sku if med else "",
-                    "medicine_name": med.name if med else "",
-                    "from_facility_id": str(prop.from_facility_id),
-                    "from_facility_code": from_fac.code if from_fac else "",
-                    "to_facility_id": str(prop.to_facility_id),
-                    "to_facility_code": to_fac.code if to_fac else "",
-                    "via_relay_facility_id": str(prop.via_relay_facility_id)
-                    if prop.via_relay_facility_id
-                    else None,
-                    "batch_id": str(prop.batch_id),
-                    "quantity_base": prop.quantity_base,
-                    "received_qty_base": prop.received_qty_base,
-                    "status": prop.status.value,
-                    "source_stock_version": prop.source_stock_version,
-                    "proposed_by": str(prop.proposed_by),
-                    "approved_by": str(prop.approved_by) if prop.approved_by else None,
-                    "is_break_glass": prop.is_break_glass,
-                    "break_glass_reason": prop.break_glass_reason,
-                    "expires_at": prop.expires_at.isoformat() if prop.expires_at else None,
-                    "evidence": ev_raw,
-                    "narrative": narrative,
-                }
-            )
-        return out
+        return [
+            {
+                "id": str(prop.id),
+                "fixture_id": prop.fixture_id,
+                "medicine_id": str(prop.medicine_id),
+                "medicine_sku": meds[prop.medicine_id].sku if prop.medicine_id in meds else "",
+                "medicine_name": meds[prop.medicine_id].name if prop.medicine_id in meds else "",
+                "from_facility_id": str(prop.from_facility_id),
+                "from_facility_code": (
+                    facs[prop.from_facility_id].code if prop.from_facility_id in facs else ""
+                ),
+                "to_facility_id": str(prop.to_facility_id),
+                "to_facility_code": (
+                    facs[prop.to_facility_id].code if prop.to_facility_id in facs else ""
+                ),
+                "via_relay_facility_id": str(prop.via_relay_facility_id)
+                if prop.via_relay_facility_id
+                else None,
+                "batch_id": str(prop.batch_id),
+                "quantity_base": prop.quantity_base,
+                "received_qty_base": prop.received_qty_base,
+                "status": prop.status.value,
+                "source_stock_version": prop.source_stock_version,
+                "proposed_by": str(prop.proposed_by),
+                "approved_by": str(prop.approved_by) if prop.approved_by else None,
+                "is_break_glass": prop.is_break_glass,
+                "break_glass_reason": prop.break_glass_reason,
+                "expires_at": prop.expires_at.isoformat() if prop.expires_at else None,
+                "evidence": (ev_raw := json.loads(ev_json) if ev_json else {}),
+                "narrative": render_narrative_from_json(ev_raw, lang),
+            }
+            for prop, ev_json in items
+        ]
 
-    def _render_narrative_from_json(self, ev_raw: dict[str, Any], lang: str) -> str:
-        if "affected_entities" not in ev_raw:
-            return ""
-        ev = ExplanationEvidence(
-            schema_version=ev_raw["schema_version"],
-            why=ExplanationWhy(
-                primary_driver=ev_raw["why"]["primary_driver"],
-                summary_code=ev_raw["why"]["summary_code"],
-                feature_attributions=tuple(
-                    FeatureAttribution(**fa) for fa in ev_raw["why"]["feature_attributions"]
-                ),
-            ),
-            affected_entities=AffectedEntities(
-                medicine=ev_raw["affected_entities"]["medicine"],
-                recipient_facility=ev_raw["affected_entities"]["recipient_facility"],
-                donor_facility=ev_raw["affected_entities"].get("donor_facility"),
-                relay_facility=ev_raw["affected_entities"].get("relay_facility"),
-                batches=tuple(
-                    AffectedBatchInfo(**b) for b in ev_raw["affected_entities"]["batches"]
-                ),
-            ),
-            recommended_action=RecommendedActionInfo(**ev_raw["recommended_action"]),
-            quantified_impact_range=QuantifiedImpactRange(
-                recipient_dos_before=(
-                    float(ev_raw["quantified_impact_range"]["recipient_dos_before"][0]),
-                    float(ev_raw["quantified_impact_range"]["recipient_dos_before"][1]),
-                ),
-                recipient_dos_after=(
-                    float(ev_raw["quantified_impact_range"]["recipient_dos_after"][0]),
-                    float(ev_raw["quantified_impact_range"]["recipient_dos_after"][1]),
-                ),
-                stockout_probability_before=ev_raw["quantified_impact_range"][
-                    "stockout_probability_before"
-                ],
-                stockout_probability_after=ev_raw["quantified_impact_range"][
-                    "stockout_probability_after"
-                ],
-                donor_wastage_units_before=ev_raw["quantified_impact_range"][
-                    "donor_wastage_units_before"
-                ],
-                donor_wastage_units_after=ev_raw["quantified_impact_range"][
-                    "donor_wastage_units_after"
-                ],
-                wastage_value_saved_inr=ev_raw["quantified_impact_range"][
-                    "wastage_value_saved_inr"
-                ],
-            ),
-            data_caveats=tuple(DataCaveat(**c) for c in ev_raw.get("data_caveats", [])),
-        )
-        return render_deterministic_narrative(ev, lang)
-
-    def create_step_up_challenge(
-        self, actor: ActorContext, transfer_id: UUID
-    ) -> dict[str, Any]:
+    def create_step_up_challenge(self, actor: ActorContext, transfer_id: UUID) -> dict[str, Any]:
         """Issue proposal-bound in-app single-use step-up code (Erratum #4: never SMS)."""
-        found = self._repo.get_transfer(transfer_id)
-        if found is None:
-            raise NotFoundError("TRANSFER_NOT_FOUND", "Transfer proposal not found.")
-        prop, _ = found
-        from_fac = self._repo.get_facility(prop.from_facility_id)
-        authorize(
-            actor,
-            Action.STEP_UP_TRANSFER,
-            ResourceContext(region=from_fac.region if from_fac else None),
-        )
+        prop, _ = self._require_transfer_and_auth(actor, transfer_id, Action.STEP_UP_TRANSFER)
         try:
             check_segregation_of_duties(actor, prop.proposed_by)
         except GovernanceViolation as exc:
@@ -808,16 +714,13 @@ class SupplyService:
                 consumed_at=None,
             )
         )
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action="STEP_UP_CHALLENGE_ISSUED",
-            severity="INFO",
-            entity_type="TRANSFER_PROPOSAL",
-            entity_id=prop.id,
-            payload_dict={"challenge_digest": digest, "delivery": "IN_APP"},
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
+        self._audit(
+            actor,
+            "STEP_UP_CHALLENGE_ISSUED",
+            "TRANSFER_PROPOSAL",
+            prop.id,
+            {"challenge_digest": digest, "delivery": "IN_APP"},
+            now,
         )
         self._repo.commit()
         return {
@@ -828,40 +731,22 @@ class SupplyService:
             "expires_in_seconds": 300,
         }
 
-    def approve_transfer_action(
+    def _verify_step_up_or_forbid(
         self,
         actor: ActorContext,
-        transfer_id: UUID,
-        *,
-        step_up_code: str | None = None,
-        webauthn_signature_b64: str | None = None,
-    ) -> dict[str, Any]:
-        """Approve PENDING_APPROVAL transfer with SoD, step-up, and TOCTOU revalidation."""
-        found = self._repo.get_transfer(transfer_id)
-        if found is None:
-            raise NotFoundError("TRANSFER_NOT_FOUND", "Transfer proposal not found.")
-        prop, ev_json = found
-        from_fac = self._repo.get_facility(prop.from_facility_id)
-        authorize(
-            actor,
-            Action.APPROVE_TRANSFER,
-            ResourceContext(region=from_fac.region if from_fac else None),
-        )
-        try:
-            check_segregation_of_duties(actor, prop.proposed_by)
-        except GovernanceViolation as exc:
-            raise ForbiddenError(exc.code, exc.message) from exc
-
-        now = self._clock.now()
-        # Verify proposal-bound step-up (single-use code or WebAuthn P-256 signature)
-        verified_step_up = False
+        prop: TransferProposal,
+        now: datetime,
+        step_up_code: str | None,
+        webauthn_signature_b64: str | None,
+    ) -> None:
+        verified = False
         if webauthn_signature_b64:
             user = self._repo.get_user_by_id(actor.id)
             digest = compute_proposal_challenge_digest(
                 prop.id, prop.quantity_base, prop.source_stock_version
             )
             if user and user.webauthn_public_key_pem:
-                verified_step_up = verify_webauthn_p256_assertion(
+                verified = verify_webauthn_p256_assertion(
                     user.webauthn_public_key_pem, digest, webauthn_signature_b64
                 )
         elif step_up_code:
@@ -873,33 +758,34 @@ class SupplyService:
                 and verify_constant_time(ch.code_hash, step_up_code)
             ):
                 self._repo.consume_step_up_challenge(ch.id, now)
-                verified_step_up = True
-
-        if not verified_step_up:
+                verified = True
+        if not verified:
             raise ForbiddenError(
                 "STEP_UP_REQUIRED",
                 "Valid proposal-bound single-use code or WebAuthn signature required.",
             )
 
-        pos = self._repo.get_stock_position(prop.from_facility_id, prop.medicine_id)
-        batch = self._repo.get_batch(prop.batch_id)
-        med = self._repo.get_medicine(prop.medicine_id)
-        if pos is None or batch is None or med is None:
-            raise NotFoundError("INVENTORY_NOT_FOUND", "Source inventory missing.")
-        daily_demand, safety_stock, confidence, _ = self._repo.get_position_meta(
-            prop.from_facility_id, prop.medicine_id
-        )
+    def approve_transfer_action(
+        self,
+        actor: ActorContext,
+        transfer_id: UUID,
+        *,
+        step_up_code: str | None = None,
+        webauthn_signature_b64: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve PENDING_APPROVAL transfer with SoD, step-up, and TOCTOU revalidation."""
+        prop, ev_json = self._require_transfer_and_auth(actor, transfer_id, Action.APPROVE_TRANSFER)
+        try:
+            check_segregation_of_duties(actor, prop.proposed_by)
+        except GovernanceViolation as exc:
+            raise ForbiddenError(exc.code, exc.message) from exc
+
+        now = self._clock.now()
+        self._verify_step_up_or_forbid(actor, prop, now, step_up_code, webauthn_signature_b64)
+        pos, batch, med, d_dem, s_stock, conf = self._require_source_inventory(prop)
         try:
             next_prop = approve_transfer(
-                prop,
-                actor,
-                pos,
-                batch,
-                daily_demand,
-                safety_stock,
-                med.horizon_days,
-                confidence,
-                now,
+                prop, actor, pos, batch, d_dem, s_stock, med.horizon_days, conf, now
             )
         except GovernanceViolation as exc:
             raise ConflictError(exc.code, exc.message) from exc
@@ -909,24 +795,19 @@ class SupplyService:
             rel_pos, rel_batches = release_batch_reservation(
                 pos, batches, batch.id, prop.quantity_base
             )
-            self._repo.save_stock_position(rel_pos, daily_demand, safety_stock, confidence, True)
+            self._repo.save_stock_position(rel_pos, d_dem, s_stock, conf, True)
             for b in rel_batches:
                 self._repo.save_batch(b)
 
         self._repo.save_transfer(next_prop, ev_json, now)
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action=f"TRANSFER_{next_prop.status.value}",
+        self._audit(
+            actor,
+            f"TRANSFER_{next_prop.status.value}",
+            "TRANSFER_PROPOSAL",
+            next_prop.id,
+            {"quantity_base": next_prop.quantity_base, "reason": next_prop.break_glass_reason},
+            now,
             severity="WARNING" if next_prop.status is TransferStatus.EXPIRED else "INFO",
-            entity_type="TRANSFER_PROPOSAL",
-            entity_id=next_prop.id,
-            payload_dict={
-                "quantity_base": next_prop.quantity_base,
-                "reason": next_prop.break_glass_reason,
-            },
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
         )
         self._repo.commit()
         return {
@@ -945,20 +826,8 @@ class SupplyService:
         reason: str,
     ) -> dict[str, Any]:
         """Break-glass dual-signature override: FACILITY_MANAGER + REGIONAL_APPROVER only."""
-        from app.application.security import verify_password
-
-        found = self._repo.get_transfer(transfer_id)
-        if found is None:
-            raise NotFoundError("TRANSFER_NOT_FOUND", "Transfer proposal not found.")
-        prop, ev_json = found
-        from_fac = self._repo.get_facility(prop.from_facility_id)
-        authorize(
-            actor,
-            Action.BREAK_GLASS_APPROVE,
-            ResourceContext(
-                region=from_fac.region if from_fac else None,
-                from_facility_id=prop.from_facility_id,
-            ),
+        prop, ev_json = self._require_transfer_and_auth(
+            actor, transfer_id, Action.BREAK_GLASS_APPROVE
         )
         cosigner_user = self._repo.get_user_by_username(cosigner_username)
         if cosigner_user is None or not verify_password(
@@ -974,14 +843,7 @@ class SupplyService:
             delegated_from_id=self._repo.get_delegated_from_user_id(cosigner_user.id),
         )
         now = self._clock.now()
-        pos = self._repo.get_stock_position(prop.from_facility_id, prop.medicine_id)
-        batch = self._repo.get_batch(prop.batch_id)
-        med = self._repo.get_medicine(prop.medicine_id)
-        if pos is None or batch is None or med is None:
-            raise NotFoundError("INVENTORY_NOT_FOUND", "Source inventory missing.")
-        daily_demand, safety_stock, confidence, _ = self._repo.get_position_meta(
-            prop.from_facility_id, prop.medicine_id
-        )
+        pos, batch, med, d_dem, s_stock, conf = self._require_source_inventory(prop)
         try:
             next_prop = approve_break_glass(
                 prop,
@@ -990,48 +852,36 @@ class SupplyService:
                 reason,
                 pos,
                 batch,
-                daily_demand,
-                safety_stock,
+                d_dem,
+                s_stock,
                 med.horizon_days,
-                confidence,
+                conf,
                 now,
             )
         except GovernanceViolation as exc:
             raise ForbiddenError(exc.code, exc.message) from exc
 
         self._repo.save_transfer(next_prop, ev_json, now)
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action="TRANSFER_BREAK_GLASS_APPROVED",
-            severity="CRITICAL",
-            entity_type="TRANSFER_PROPOSAL",
-            entity_id=next_prop.id,
-            payload_dict={
+        self._audit(
+            actor,
+            "TRANSFER_BREAK_GLASS_APPROVED",
+            "TRANSFER_PROPOSAL",
+            next_prop.id,
+            {
                 "cosigner_id": str(cosigner_ctx.id),
                 "cosigner_role": cosigner_ctx.role.value,
                 "reason": reason,
             },
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
+            now,
+            severity="CRITICAL",
         )
         self._repo.commit()
         return {"id": str(next_prop.id), "status": next_prop.status.value, "is_break_glass": True}
 
     def donor_confirm_action(self, actor: ActorContext, transfer_id: UUID) -> dict[str, Any]:
         """Donor pharmacist confirms physical batch availability."""
-        found = self._repo.get_transfer(transfer_id)
-        if found is None:
-            raise NotFoundError("TRANSFER_NOT_FOUND", "Transfer proposal not found.")
-        prop, ev_json = found
-        from_fac = self._repo.get_facility(prop.from_facility_id)
-        authorize(
-            actor,
-            Action.DONOR_CONFIRM_TRANSFER,
-            ResourceContext(
-                region=from_fac.region if from_fac else None,
-                from_facility_id=prop.from_facility_id,
-            ),
+        prop, ev_json = self._require_transfer_and_auth(
+            actor, transfer_id, Action.DONOR_CONFIRM_TRANSFER
         )
         try:
             next_prop = donor_confirm_transfer(prop, actor)
@@ -1039,55 +889,27 @@ class SupplyService:
             raise ConflictError(exc.code, exc.message) from exc
         now = self._clock.now()
         self._repo.save_transfer(next_prop, ev_json, now)
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action="TRANSFER_DONOR_CONFIRMED",
-            severity="INFO",
-            entity_type="TRANSFER_PROPOSAL",
-            entity_id=next_prop.id,
-            payload_dict={"batch_id": str(next_prop.batch_id)},
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
+        self._audit(
+            actor,
+            "TRANSFER_DONOR_CONFIRMED",
+            "TRANSFER_PROPOSAL",
+            next_prop.id,
+            {"batch_id": str(next_prop.batch_id)},
+            now,
         )
         self._repo.commit()
         return {"id": str(next_prop.id), "status": next_prop.status.value}
 
     def dispatch_action(self, actor: ActorContext, transfer_id: UUID) -> dict[str, Any]:
         """Revalidate hard invariants, post TRANSFER_OUT, and transition to DISPATCHED."""
-        found = self._repo.get_transfer(transfer_id)
-        if found is None:
-            raise NotFoundError("TRANSFER_NOT_FOUND", "Transfer proposal not found.")
-        prop, ev_json = found
-        from_fac = self._repo.get_facility(prop.from_facility_id)
-        authorize(
-            actor,
-            Action.DISPATCH_TRANSFER,
-            ResourceContext(
-                region=from_fac.region if from_fac else None,
-                from_facility_id=prop.from_facility_id,
-            ),
+        prop, ev_json = self._require_transfer_and_auth(
+            actor, transfer_id, Action.DISPATCH_TRANSFER
         )
         now = self._clock.now()
-        pos = self._repo.get_stock_position(prop.from_facility_id, prop.medicine_id)
-        batch = self._repo.get_batch(prop.batch_id)
-        med = self._repo.get_medicine(prop.medicine_id)
-        if pos is None or batch is None or med is None:
-            raise NotFoundError("INVENTORY_NOT_FOUND", "Source inventory missing.")
-        daily_demand, safety_stock, confidence, _ = self._repo.get_position_meta(
-            prop.from_facility_id, prop.medicine_id
-        )
+        pos, batch, med, d_dem, s_stock, conf = self._require_source_inventory(prop)
         try:
             next_prop = dispatch_transfer(
-                prop,
-                actor,
-                pos,
-                batch,
-                daily_demand,
-                safety_stock,
-                med.horizon_days,
-                confidence,
-                now,
+                prop, actor, pos, batch, d_dem, s_stock, med.horizon_days, conf, now
             )
         except GovernanceViolation as exc:
             raise ConflictError(exc.code, exc.message) from exc
@@ -1110,40 +932,34 @@ class SupplyService:
             rel_pos, rel_batches, rec_ev = apply_ledger_event(rel_pos, rel_batches, ev)
             self._repo.append_ledger_event(rec_ev)
 
-            # Increment destination in_transit_base
             dest_pos = self._repo.get_stock_position(prop.to_facility_id, prop.medicine_id)
             if dest_pos is not None:
-                d_dem, d_ss, d_conf, _ = self._repo.get_position_meta(
+                dest_dem, dest_ss, dest_conf, _ = self._repo.get_position_meta(
                     prop.to_facility_id, prop.medicine_id
                 )
-                from dataclasses import replace
-
                 self._repo.save_stock_position(
                     replace(
                         dest_pos,
                         in_transit_base=dest_pos.in_transit_base + prop.quantity_base,
                         stock_version=dest_pos.stock_version + 1,
                     ),
-                    d_dem,
-                    d_ss,
-                    d_conf,
+                    dest_dem,
+                    dest_ss,
+                    dest_conf,
                     True,
                 )
 
-        self._repo.save_stock_position(rel_pos, daily_demand, safety_stock, confidence, True)
+        self._repo.save_stock_position(rel_pos, d_dem, s_stock, conf, True)
         for b in rel_batches:
             self._repo.save_batch(b)
         self._repo.save_transfer(next_prop, ev_json, now)
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action=f"TRANSFER_{next_prop.status.value}",
-            severity="INFO",
-            entity_type="TRANSFER_PROPOSAL",
-            entity_id=next_prop.id,
-            payload_dict={"quantity_base": next_prop.quantity_base},
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
+        self._audit(
+            actor,
+            f"TRANSFER_{next_prop.status.value}",
+            "TRANSFER_PROPOSAL",
+            next_prop.id,
+            {"quantity_base": next_prop.quantity_base},
+            now,
         )
         self._repo.commit()
         return {"id": str(next_prop.id), "status": next_prop.status.value}
@@ -1152,18 +968,8 @@ class SupplyService:
         self, actor: ActorContext, transfer_id: UUID, received_qty_base: int
     ) -> dict[str, Any]:
         """Destination pharmacist confirms full or partial receipt."""
-        found = self._repo.get_transfer(transfer_id)
-        if found is None:
-            raise NotFoundError("TRANSFER_NOT_FOUND", "Transfer proposal not found.")
-        prop, ev_json = found
-        to_fac = self._repo.get_facility(prop.to_facility_id)
-        authorize(
-            actor,
-            Action.RECEIVE_TRANSFER,
-            ResourceContext(
-                region=to_fac.region if to_fac else None,
-                to_facility_id=prop.to_facility_id,
-            ),
+        prop, ev_json = self._require_transfer_and_auth(
+            actor, transfer_id, Action.RECEIVE_TRANSFER, scope_recipient=True
         )
         try:
             next_prop = receive_transfer(prop, actor, received_qty_base)
@@ -1173,57 +979,17 @@ class SupplyService:
         now = self._clock.now()
         dest_pos = self._repo.get_stock_position(prop.to_facility_id, prop.medicine_id)
         if dest_pos is not None:
-            batches = self._repo.list_batches(prop.to_facility_id, prop.medicine_id)
-            ev_in = LedgerEvent(
-                id=uuid4(),
-                facility_id=prop.to_facility_id,
-                medicine_id=prop.medicine_id,
-                batch_id=batches[0].id if batches else None,
-                movement_type=MovementType.TRANSFER_IN,
-                quantity_delta_base=received_qty_base,
-                reference_id=f"TRF-{prop.id}",
-                idempotency_key=f"recv-in-{prop.id}",
-                client_occurred_at=now,
-                server_recorded_at=now,
-            )
-            dest_pos, batches, rec_in = apply_ledger_event(dest_pos, batches, ev_in)
-            self._repo.append_ledger_event(rec_in)
-
-            shortfall = prop.quantity_base - received_qty_base
-            if shortfall > 0:
-                ev_wo = LedgerEvent(
-                    id=uuid4(),
-                    facility_id=prop.to_facility_id,
-                    medicine_id=prop.medicine_id,
-                    batch_id=None,
-                    movement_type=MovementType.IN_TRANSIT_WRITE_OFF,
-                    quantity_delta_base=-shortfall,
-                    reference_id=f"TRF-SHORT-{prop.id}",
-                    idempotency_key=f"recv-wo-{prop.id}",
-                    client_occurred_at=now,
-                    server_recorded_at=now,
-                )
-                dest_pos, batches, rec_wo = apply_ledger_event(dest_pos, batches, ev_wo)
-                self._repo.append_ledger_event(rec_wo)
-
-            d_dem, d_ss, d_conf, _ = self._repo.get_position_meta(
-                prop.to_facility_id, prop.medicine_id
-            )
-            self._repo.save_stock_position(dest_pos, d_dem, d_ss, d_conf, True)
-            for b in batches:
-                self._repo.save_batch(b)
+            self._apply_receipt_ledger(prop, dest_pos, received_qty_base, now)
 
         self._repo.save_transfer(next_prop, ev_json, now)
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action=f"TRANSFER_{next_prop.status.value}",
+        self._audit(
+            actor,
+            f"TRANSFER_{next_prop.status.value}",
+            "TRANSFER_PROPOSAL",
+            next_prop.id,
+            {"received_qty_base": received_qty_base},
+            now,
             severity="WARNING" if next_prop.status is TransferStatus.PARTIALLY_RECEIVED else "INFO",
-            entity_type="TRANSFER_PROPOSAL",
-            entity_id=next_prop.id,
-            payload_dict={"received_qty_base": received_qty_base},
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
         )
         self._repo.commit()
         return {
@@ -1231,6 +997,53 @@ class SupplyService:
             "status": next_prop.status.value,
             "received_qty_base": received_qty_base,
         }
+
+    def _apply_receipt_ledger(
+        self,
+        prop: TransferProposal,
+        dest_pos: StockPosition,
+        received_qty_base: int,
+        now: datetime,
+    ) -> None:
+        batches = self._repo.list_batches(prop.to_facility_id, prop.medicine_id)
+        ev_in = LedgerEvent(
+            id=uuid4(),
+            facility_id=prop.to_facility_id,
+            medicine_id=prop.medicine_id,
+            batch_id=batches[0].id if batches else None,
+            movement_type=MovementType.TRANSFER_IN,
+            quantity_delta_base=received_qty_base,
+            reference_id=f"TRF-{prop.id}",
+            idempotency_key=f"recv-in-{prop.id}",
+            client_occurred_at=now,
+            server_recorded_at=now,
+        )
+        dest_pos, batches, rec_in = apply_ledger_event(dest_pos, batches, ev_in)
+        self._repo.append_ledger_event(rec_in)
+
+        shortfall = prop.quantity_base - received_qty_base
+        if shortfall > 0:
+            ev_wo = LedgerEvent(
+                id=uuid4(),
+                facility_id=prop.to_facility_id,
+                medicine_id=prop.medicine_id,
+                batch_id=None,
+                movement_type=MovementType.IN_TRANSIT_WRITE_OFF,
+                quantity_delta_base=-shortfall,
+                reference_id=f"TRF-SHORT-{prop.id}",
+                idempotency_key=f"recv-wo-{prop.id}",
+                client_occurred_at=now,
+                server_recorded_at=now,
+            )
+            dest_pos, batches, rec_wo = apply_ledger_event(dest_pos, batches, ev_wo)
+            self._repo.append_ledger_event(rec_wo)
+
+        d_dem, d_ss, d_conf, _ = self._repo.get_position_meta(
+            prop.to_facility_id, prop.medicine_id
+        )
+        self._repo.save_stock_position(dest_pos, d_dem, d_ss, d_conf, True)
+        for b in batches:
+            self._repo.save_batch(b)
 
     def list_procurement_view(self, actor: ActorContext) -> list[dict[str, Any]]:
         """List transfer-before-buy procurement proposals."""
@@ -1274,21 +1087,16 @@ class SupplyService:
             raise ForbiddenError(exc.code, exc.message) from exc
         if proc.status is not ProcurementStatus.PENDING_APPROVAL:
             raise ConflictError("INVALID_STATE", "Procurement not pending approval.")
-        from dataclasses import replace
-
         updated = replace(proc, status=ProcurementStatus.APPROVED, approved_by=actor.id)
         now = self._clock.now()
         self._repo.save_procurement(updated)
-        self._repo.append_audit_entry(
-            actor_id=actor.id,
-            actor_role=actor.role.value,
-            action="PROCUREMENT_APPROVED",
-            severity="INFO",
-            entity_type="PROCUREMENT_PROPOSAL",
-            entity_id=updated.id,
-            payload_dict={"recommended_qty_base": updated.recommended_qty_base},
-            now=now,
-            ed25519_seed_b64=self._ed25519_seed,
+        self._audit(
+            actor,
+            "PROCUREMENT_APPROVED",
+            "PROCUREMENT_PROPOSAL",
+            updated.id,
+            {"recommended_qty_base": updated.recommended_qty_base},
+            now,
         )
         self._repo.commit()
         return {"id": str(updated.id), "status": updated.status.value}
@@ -1309,26 +1117,9 @@ class SupplyService:
         fac_by_id = {f.id: f for f in facilities}
         medicines = self._repo.list_medicines()
         med_by_id = {m.id: m for m in medicines}
-        states_by_med: dict[UUID, tuple[FacilityMedicineState, ...]] = {}
-        for med in medicines:
-            st_list: list[FacilityMedicineState] = []
-            for fac in facilities:
-                pos = self._repo.get_stock_position(fac.id, med.id)
-                if pos is None:
-                    continue
-                d_dem, d_ss, d_conf, _ = self._repo.get_position_meta(fac.id, med.id)
-                batches = self._repo.list_batches(fac.id, med.id)
-                st_list.append(
-                    FacilityMedicineState(
-                        facility=fac,
-                        position=pos,
-                        batches=batches,
-                        daily_demand=d_dem,
-                        safety_stock=d_ss,
-                        confidence=d_conf,
-                    )
-                )
-            states_by_med[med.id] = tuple(st_list)
+        states_by_med, _ = self._collect_states_by_medicine(
+            facilities, medicines, now.date(), include_fefo=False
+        )
 
         sim = run_what_if_simulation(
             medicines=medicines,

@@ -43,8 +43,13 @@ export const WorkbenchPage: React.FC<Props> = ({ user, lang, t, announce }) => {
   };
 
   useEffect(() => {
-    void loadTransfers();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let active = true;
+    void api.getTransfers(lang).then((trs) => {
+      if (active) setTransfers(trs);
+    });
+    return () => {
+      active = false;
+    };
   }, [lang]);
 
   useEffect(() => {

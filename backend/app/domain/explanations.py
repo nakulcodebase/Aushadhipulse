@@ -160,12 +160,9 @@ def verify_llm_narrative(
             pass
     allowed_codes = set(_CODE_RE.findall(serialized))
 
-    mismatches: list[str] = []
-    for num in _NUM_RE.findall(narrative):
-        if num not in allowed_numbers:
-            mismatches.append(num)
-    for code in _CODE_RE.findall(narrative):
-        if code not in allowed_codes:
-            mismatches.append(code)
+    mismatches = [
+        *[num for num in _NUM_RE.findall(narrative) if num not in allowed_numbers],
+        *[code for code in _CODE_RE.findall(narrative) if code not in allowed_codes],
+    ]
 
     return len(mismatches) == 0, tuple(mismatches)

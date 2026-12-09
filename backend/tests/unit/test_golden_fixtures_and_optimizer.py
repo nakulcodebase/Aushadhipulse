@@ -316,3 +316,87 @@ def test_recipient_fefo_guard_blocks_dumping_onto_existing_expiring_stock() -> N
     )
     if res.transfers:
         assert res.transfers[0].quantity_base <= 8
+
+
+@pytest.mark.unit
+def test_optimizer_guardrails_cold_chain_controlled_and_low_confidence() -> None:
+    """Verify optimizer records explicit GuardrailBlocks for unsafe donors, lanes, & hubs."""
+    fx = load_golden_fixture("operational_multibatch")
+    solver = HighsMilpSolverAdapter()
+
+    # Low recipient confidence block
+    med_x = fx.medicines_by_sku["MED-X"]
+    low_conf_states = tuple(
+        replace(s, confidence=0.45) if s.facility.code == "FAC-A" else s
+        for s in fx.states_by_med[med_x.id]
+    )
+    res_conf = solve_stage1_medicine(
+        med_x, low_conf_states, fx.lanes, fx.relay_corridors, fx.reference_date, solver
+    )
+    assert any(b.reason_code == "RECIPIENT_LOW_CONFIDENCE" for b in res_conf.guardrail_blocks)
+
+    # Cold-chain donor unverified & lane lacks cold-chain
+    med_y = fx.medicines_by_sku["MED-Y"]
+    bad_donor_states = tuple(
+        replace(s, facility=replace(s.facility, is_cold_chain_verified=False))
+        if s.facility.code == "FAC-A"
+        else s
+        for s in fx.states_by_med[med_y.id]
+    )
+    res_cc_donor = solve_stage1_medicine(
+        med_y, bad_donor_states, fx.lanes, fx.relay_corridors, fx.reference_date, solver
+    )
+    assert any(b.reason_code == "COLD_CHAIN_UNVERIFIED" for b in res_cc_donor.guardrail_blocks)
+
+    non_cc_lanes = tuple(replace(ln, cold_chain_capable=False) for ln in fx.lanes)
+    res_cc_lane = solve_stage1_medicine(
+        med_y, fx.states_by_med[med_y.id], non_cc_lanes, (), fx.reference_date, solver
+    )
+    assert any(b.reason_code == "LANE_NO_COLD_CHAIN" for b in res_cc_lane.guardrail_blocks)
+
+    # Relay hub cold-chain unverified for MED-W
+    med_w = fx.medicines_by_sku["MED-W"]
+    bad_hub_states = tuple(
+        replace(s, facility=replace(s.facility, is_cold_chain_verified=False))
+        if s.facility.code == "FAC-A"
+        else s
+        for s in fx.states_by_med[med_w.id]
+    )
+    res_hub = solve_stage1_medicine(
+        med_w, bad_hub_states, fx.lanes, fx.relay_corridors, fx.reference_date, solver
+    )
+    assert any(b.reason_code == "HUB_COLD_CHAIN_UNVERIFIED" for b in res_hub.guardrail_blocks)
+
+    # Controlled medicine unlicensed recipient block
+    ctrl_med = replace(med_x, is_controlled=True)
+    unlicensed = tuple(
+        replace(s, facility=replace(s.facility, is_controlled_licensed=False))
+        if s.facility.code == "FAC-A"
+        else s
+        for s in fx.states_by_med[med_x.id]
+    )
+    res_ctrl = solve_stage1_medicine(
+        ctrl_med, unlicensed, fx.lanes, fx.relay_corridors, fx.reference_date, solver
+    )
+    assert any(b.reason_code == "CONTROLLED_UNLICENSED" for b in res_ctrl.guardrail_blocks)
+
+
+@pytest.mark.unit
+def test_procurement_knapsack_large_budget_greedy_fallback() -> None:
+    """Verify greedy ratio path when procurement budget exceeds DP discretization table cap."""
+    fx = load_golden_fixture("problem_statement_xyz")
+    med_x = fx.medicines_by_sku["MED-X"]
+    fac_a = fx.facilities_by_code["FAC-A"]
+    cand = ProcurementCandidate(
+        facility_id=fac_a.id,
+        medicine=med_x,
+        on_hand_base=20,
+        in_transit_base=0,
+        inbound_transfer_offset=18,
+        daily_demand=5.0,
+        safety_stock=10,
+        stockout_probability=0.9,
+    )
+    recs = plan_transfer_before_buy_knapsack((cand,), procurement_budget_inr=5_000_000.0)
+    assert len(recs) == 1
+    assert recs[0].recommended_qty_base >= recs[0].net_deficit_base

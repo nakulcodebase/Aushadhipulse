@@ -87,6 +87,62 @@ class StockPosition:
         )
 
 
+_ON_HAND_MOVEMENTS = frozenset(
+    {
+        MovementType.RECEIPT,
+        MovementType.DISPENSE,
+        MovementType.TRANSFER_OUT,
+        MovementType.ADJUSTMENT,
+        MovementType.EXPIRY_WRITE_OFF,
+    }
+)
+
+
+def _compute_next_balances(
+    position: StockPosition, event: LedgerEvent
+) -> tuple[int, int, int, bool, bool]:
+    """Compute post-event (on_hand, in_transit, quarantined, collision, frozen) tuple."""
+    new_on_hand = position.on_hand_base
+    new_in_transit = position.in_transit_base
+    new_quarantined = position.quarantined_base
+    collision = False
+    frozen = position.outbound_frozen
+
+    if event.movement_type in _ON_HAND_MOVEMENTS:
+        candidate = position.on_hand_base + event.quantity_delta_base
+        if candidate < 0:
+            new_on_hand = 0
+            collision = True
+            frozen = True
+        else:
+            new_on_hand = candidate
+        if event.movement_type == MovementType.EXPIRY_WRITE_OFF and event.quantity_delta_base < 0:
+            new_quarantined = max(0, new_quarantined + event.quantity_delta_base)
+    elif event.movement_type == MovementType.TRANSFER_IN:
+        if event.quantity_delta_base < 0:
+            raise ValueError("TRANSFER_IN quantity_delta_base must be non-negative")
+        new_on_hand = position.on_hand_base + event.quantity_delta_base
+        new_in_transit = max(0, position.in_transit_base - event.quantity_delta_base)
+    elif event.movement_type == MovementType.IN_TRANSIT_WRITE_OFF:
+        new_in_transit = max(0, position.in_transit_base - abs(event.quantity_delta_base))
+
+    return new_on_hand, new_in_transit, new_quarantined, collision, frozen
+
+
+def _update_batches_for_event(
+    batches: tuple[InventoryBatch, ...], event: LedgerEvent
+) -> tuple[InventoryBatch, ...]:
+    """Update affected lot balance while skipping in-transit write-off adjustments."""
+    if event.batch_id is None or event.movement_type == MovementType.IN_TRANSIT_WRITE_OFF:
+        return batches
+    return tuple(
+        replace(batch, on_hand_base=max(0, batch.on_hand_base + event.quantity_delta_base))
+        if batch.id == event.batch_id
+        else batch
+        for batch in batches
+    )
+
+
 def apply_ledger_event(
     position: StockPosition,
     batches: tuple[InventoryBatch, ...],
@@ -96,51 +152,10 @@ def apply_ledger_event(
     if event.facility_id != position.facility_id or event.medicine_id != position.medicine_id:
         raise ValueError("LedgerEvent facility/medicine mismatch")
 
-    new_on_hand = position.on_hand_base
-    new_in_transit = position.in_transit_base
-    new_quarantined = position.quarantined_base
-    collision = False
-    frozen = position.outbound_frozen
-
-    if event.movement_type in {
-        MovementType.RECEIPT,
-        MovementType.DISPENSE,
-        MovementType.TRANSFER_OUT,
-        MovementType.ADJUSTMENT,
-        MovementType.EXPIRY_WRITE_OFF,
-    }:
-        candidate = position.on_hand_base + event.quantity_delta_base
-        if candidate < 0:
-            # Clamp on_hand at 0, flag negative collision, freeze outbound transfers
-            new_on_hand = 0
-            collision = True
-            frozen = True
-        else:
-            new_on_hand = candidate
-        if event.movement_type == MovementType.EXPIRY_WRITE_OFF and event.quantity_delta_base < 0:
-            new_quarantined = max(0, new_quarantined + event.quantity_delta_base)
-
-    elif event.movement_type == MovementType.TRANSFER_IN:
-        if event.quantity_delta_base < 0:
-            raise ValueError("TRANSFER_IN quantity_delta_base must be non-negative")
-        new_on_hand = position.on_hand_base + event.quantity_delta_base
-        new_in_transit = max(0, position.in_transit_base - event.quantity_delta_base)
-
-    elif event.movement_type == MovementType.IN_TRANSIT_WRITE_OFF:
-        delta = abs(event.quantity_delta_base)
-        new_in_transit = max(0, position.in_transit_base - delta)
-
-    updated_batches: list[InventoryBatch] = []
-    for batch in batches:
-        if event.batch_id is not None and batch.id == event.batch_id:
-            if event.movement_type != MovementType.IN_TRANSIT_WRITE_OFF:
-                b_on_hand = max(0, batch.on_hand_base + event.quantity_delta_base)
-                updated_batches.append(replace(batch, on_hand_base=b_on_hand))
-            else:
-                updated_batches.append(batch)
-        else:
-            updated_batches.append(batch)
-
+    new_on_hand, new_in_transit, new_quarantined, collision, frozen = _compute_next_balances(
+        position, event
+    )
+    updated_batches = _update_batches_for_event(batches, event)
     updated_position = replace(
         position,
         stock_version=position.stock_version + 1,
@@ -155,8 +170,7 @@ def apply_ledger_event(
             else position.last_count_at
         ),
     )
-    recorded_event = replace(event, is_negative_collision=collision)
-    return updated_position, tuple(updated_batches), recorded_event
+    return updated_position, updated_batches, replace(event, is_negative_collision=collision)
 
 
 def reserve_batch_stock(

@@ -46,6 +46,51 @@ class FacilityExpirySummary:
     batch_projections: tuple[BatchExpiryProjection, ...]
 
 
+def _step_fefo_day(
+    active: list[InventoryBatch],
+    today: date,
+    day_offset: int,
+    rate: float,
+    remaining_by_batch: dict[UUID, float],
+    dispensed_by_batch: dict[UUID, float],
+    expired_by_batch: dict[UUID, float],
+) -> None:
+    """Deplete one day of FEFO demand and expire batches reaching shelf-life end."""
+    demand_left = rate
+    for b in active:
+        if (b.expiry_date - today).days - day_offset <= 0:
+            continue
+        avail = remaining_by_batch[b.id]
+        if avail <= 0.0 or demand_left <= 0.0:
+            continue
+        take = min(avail, demand_left)
+        remaining_by_batch[b.id] -= take
+        dispensed_by_batch[b.id] += take
+        demand_left -= take
+
+    for b in active:
+        if (b.expiry_date - today).days - (day_offset + 1) <= 0 and remaining_by_batch[b.id] > 0.0:
+            expired_by_batch[b.id] += remaining_by_batch[b.id]
+            remaining_by_batch[b.id] = 0.0
+
+
+def _classify_expiry_directive(
+    days_to_exp: int,
+    exp_qty: float,
+    disp_qty: float,
+    horizon_days: int,
+    min_shelf_life_days: int,
+) -> ExpiryDirective:
+    """Classify actionable FEFO directive from projected batch wastage and horizon."""
+    if days_to_exp <= 0 or (exp_qty > 0.0 and days_to_exp <= min_shelf_life_days):
+        return ExpiryDirective.RETURN_OR_WRITEOFF
+    if exp_qty > 0.0:
+        return ExpiryDirective.RESCUE_TRANSFER
+    if days_to_exp <= horizon_days and disp_qty > 0.0:
+        return ExpiryDirective.PRIORITIZE_DISPENSE
+    return ExpiryDirective.HEALTHY
+
+
 def simulate_fefo_expiry(
     facility_id: UUID,
     medicine_id: UUID,
@@ -68,26 +113,15 @@ def simulate_fefo_expiry(
     expired_by_batch: dict[UUID, float] = {b.id: 0.0 for b in active}
 
     for day_offset in range(horizon_days):
-        # Step 1: Dispense up to daily rate in FEFO order from non-expired batches
-        demand_left = rate
-        for b in active:
-            days_left = (b.expiry_date - today).days - day_offset
-            if days_left <= 0:
-                continue
-            avail = remaining_by_batch[b.id]
-            if avail <= 0.0 or demand_left <= 0.0:
-                continue
-            take = min(avail, demand_left)
-            remaining_by_batch[b.id] -= take
-            dispensed_by_batch[b.id] += take
-            demand_left -= take
-
-        # Step 2: Any stock whose expiry_date falls at end of this day expires
-        for b in active:
-            days_left_after_day = (b.expiry_date - today).days - (day_offset + 1)
-            if days_left_after_day <= 0 and remaining_by_batch[b.id] > 0.0:
-                expired_by_batch[b.id] += remaining_by_batch[b.id]
-                remaining_by_batch[b.id] = 0.0
+        _step_fefo_day(
+            active,
+            today,
+            day_offset,
+            rate,
+            remaining_by_batch,
+            dispensed_by_batch,
+            expired_by_batch,
+        )
 
     projections: list[BatchExpiryProjection] = []
     total_expired = 0.0
@@ -100,16 +134,6 @@ def simulate_fefo_expiry(
         val = round(exp_qty * unit_cost, 2)
         total_expired += exp_qty
         total_value += val
-
-        if days_to_exp <= 0 or (exp_qty > 0.0 and days_to_exp <= min_shelf_life_days):
-            directive = ExpiryDirective.RETURN_OR_WRITEOFF
-        elif exp_qty > 0.0:
-            directive = ExpiryDirective.RESCUE_TRANSFER
-        elif days_to_exp <= horizon_days and disp_qty > 0.0:
-            directive = ExpiryDirective.PRIORITIZE_DISPENSE
-        else:
-            directive = ExpiryDirective.HEALTHY
-
         projections.append(
             BatchExpiryProjection(
                 batch_id=b.id,
@@ -120,7 +144,9 @@ def simulate_fefo_expiry(
                 projected_dispensed_base=disp_qty,
                 projected_expired_base=exp_qty,
                 projected_wastage_value_inr=val,
-                directive=directive,
+                directive=_classify_expiry_directive(
+                    days_to_exp, exp_qty, disp_qty, horizon_days, min_shelf_life_days
+                ),
             )
         )
 

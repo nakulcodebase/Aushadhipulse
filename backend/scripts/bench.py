@@ -39,6 +39,57 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
+def _bench_api_latencies(solver: HighsMilpSolverAdapter) -> tuple[float, float]:
+    """Measure Cached Dashboard GET p95 and What-If POST p95 against temp SQLite."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = pathlib.Path(tmpdir) / "bench.sqlite3"
+        cfg = Settings(ENVIRONMENT="test", DATABASE_URL=f"sqlite:///{db_path}", COOKIE_SECURE=False)
+        engine = create_db_engine(cfg.database_url)
+        init_sqlite_schema(engine)
+        clock = FixedClock(datetime(2026, 12, 9, 9, 0, tzinfo=UTC))
+        factory = get_session_factory(engine)
+        with factory() as sess:
+            repo = SqlAlchemySupplyRepository(sess)
+            svc = SupplyService(repo, clock, solver, cfg.audit_ed25519_private_key_b64)
+            svc.switch_fixture(
+                ActorContext(
+                    UUID("00000000-0000-0000-0000-000000000099"),
+                    "bench_seed",
+                    Role.REGIONAL_APPROVER,
+                    None,
+                    "SHIVPURI",
+                ),
+                "operational_multibatch",
+            )
+        app = create_app(settings=cfg, engine=engine, clock=clock)
+        client = TestClient(app)
+        tok = client.post(
+            "/api/v1/auth/login",
+            json={"username": "approver_reg", "password": "DemoPass#2026"},
+        ).json()["access_token"]
+        hdr = {"Authorization": f"Bearer {tok}"}
+
+        get_latencies: list[float] = []
+        for _ in range(25):
+            t0 = time.perf_counter()
+            r = client.get("/api/v1/dashboard/summary", headers=hdr)
+            assert r.status_code == 200
+            get_latencies.append((time.perf_counter() - t0) * 1000.0)
+
+        whatif_latencies: list[float] = []
+        for _ in range(10):
+            t0 = time.perf_counter()
+            r = client.post(
+                "/api/v1/simulator/what-if",
+                headers=hdr,
+                json={"outbreak_surge_pct": 50.0, "lead_time_delay_days": 3.0},
+            )
+            assert r.status_code == 200
+            whatif_latencies.append((time.perf_counter() - t0) * 1000.0)
+
+    return _percentile(get_latencies, 95), _percentile(whatif_latencies, 95)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark AushadhiPulse pipeline")
     parser.add_argument("--facilities", type=int, default=50)
@@ -96,16 +147,12 @@ def main() -> int:
         )
         for i in range(args.facilities)
     )
-    lanes: list[TransportLane] = []
-    for i in range(min(10, args.facilities)):
-        for j in range(args.facilities):
-            if i != j and (i + j) % 4 == 0:
-                lanes.append(
-                    TransportLane(
-                        uuid4(), facilities[i].id, facilities[j].id, 20.0, 1, 10.0, 0.05, 500
-                    )
-                )
-    lanes_t = tuple(lanes)
+    lanes_t = tuple(
+        TransportLane(uuid4(), facilities[i].id, facilities[j].id, 20.0, 1, 10.0, 0.05, 500)
+        for i in range(min(10, args.facilities))
+        for j in range(args.facilities)
+        if i != j and (i + j) % 4 == 0
+    )
 
     milp_times_ms: list[float] = []
     t_milp_all0 = time.perf_counter()
@@ -142,56 +189,7 @@ def main() -> int:
     milp_total_ms = (time.perf_counter() - t_milp_all0) * 1000.0
     milp_mean_ms = statistics.mean(milp_times_ms)
     milp_p95_ms = _percentile(milp_times_ms, 95)
-
-    # 3. API Endpoint latencies (Cached Dashboard GET & What-If POST)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = pathlib.Path(tmpdir) / "bench.sqlite3"
-        cfg = Settings(ENVIRONMENT="test", DATABASE_URL=f"sqlite:///{db_path}", COOKIE_SECURE=False)
-        engine = create_db_engine(cfg.database_url)
-        init_sqlite_schema(engine)
-        clock = FixedClock(datetime(2026, 12, 9, 9, 0, tzinfo=UTC))
-        factory = get_session_factory(engine)
-        with factory() as sess:
-            repo = SqlAlchemySupplyRepository(sess)
-            svc = SupplyService(repo, clock, solver, cfg.audit_ed25519_private_key_b64)
-            svc.switch_fixture(
-                ActorContext(
-                    UUID("00000000-0000-0000-0000-000000000099"),
-                    "bench_seed",
-                    Role.REGIONAL_APPROVER,
-                    None,
-                    "SHIVPURI",
-                ),
-                "operational_multibatch",
-            )
-        app = create_app(settings=cfg, engine=engine, clock=clock)
-        client = TestClient(app)
-        tok = client.post(
-            "/api/v1/auth/login",
-            json={"username": "approver_reg", "password": "DemoPass#2026"},
-        ).json()["access_token"]
-        hdr = {"Authorization": f"Bearer {tok}"}
-
-        get_latencies: list[float] = []
-        for _ in range(25):
-            t0 = time.perf_counter()
-            r = client.get("/api/v1/dashboard/summary", headers=hdr)
-            assert r.status_code == 200
-            get_latencies.append((time.perf_counter() - t0) * 1000.0)
-
-        whatif_latencies: list[float] = []
-        for _ in range(10):
-            t0 = time.perf_counter()
-            r = client.post(
-                "/api/v1/simulator/what-if",
-                headers=hdr,
-                json={"outbreak_surge_pct": 50.0, "lead_time_delay_days": 3.0},
-            )
-            assert r.status_code == 200
-            whatif_latencies.append((time.perf_counter() - t0) * 1000.0)
-
-    get_p95_ms = _percentile(get_latencies, 95)
-    whatif_p95_ms = _percentile(whatif_latencies, 95)
+    get_p95_ms, whatif_p95_ms = _bench_api_latencies(solver)
     pipeline_s = (fc_total_ms + milp_total_ms) / 1000.0
 
     print("=== AushadhiPulse Measured Benchmark Report ===")

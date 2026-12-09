@@ -50,8 +50,11 @@ line-length = 100
 src = ["app", "tests", "scripts"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "S", "SIM", "RUF"]
+select = ["E", "F", "I", "UP", "B", "S", "SIM", "RUF", "C901", "ARG", "PIE", "RET", "PERF"]
 ignore = ["S101"]  # allow assert in tests via per-file or domain invariants
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["S101", "S105", "S106"]

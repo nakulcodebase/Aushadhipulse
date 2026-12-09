@@ -155,6 +155,90 @@ class _ArcCandidate:
     cold_chain_capable: bool
 
 
+def _empty_stage1_result(
+    medicine_id: UUID,
+    blocks: list[GuardrailBlock],
+    solver_name: str,
+) -> Stage1Result:
+    """Construct an empty pruned Stage1Result."""
+    return Stage1Result(
+        medicine_id=medicine_id,
+        transfers=(),
+        guardrail_blocks=tuple(blocks),
+        used_greedy_fallback=False,
+        solve_time_ms=0.0,
+        solver_name=solver_name,
+        objective_value=0.0,
+        weighted_wastage=0.0,
+        total_donor_wastage=0.0,
+        total_recipient_overstock_wastage=0.0,
+    )
+
+
+def _block_if(
+    condition: bool,
+    blocks: list[GuardrailBlock],
+    facility_id: UUID,
+    target_id: UUID | None,
+    reason_code: str,
+    detail: str,
+) -> bool:
+    """Append a GuardrailBlock and return True when condition triggers."""
+    if condition:
+        blocks.append(GuardrailBlock(facility_id, target_id, reason_code, detail))
+        return True
+    return False
+
+
+def _has_verified_fridge(st: FacilityMedicineState) -> bool:
+    return st.facility.has_cold_chain and st.facility.is_cold_chain_verified
+
+
+def _is_cold_chain_feasible(
+    donor: FacilityMedicineState,
+    dest: FacilityMedicineState,
+    hub: FacilityMedicineState | None,
+    arc: _ArcCandidate,
+    blocks: list[GuardrailBlock],
+) -> bool:
+    """Verify cold-chain integrity across donor, carrier arc, optional relay hub, and recipient."""
+    if _block_if(
+        not _has_verified_fridge(donor),
+        blocks,
+        donor.facility.id,
+        dest.facility.id,
+        "COLD_CHAIN_UNVERIFIED",
+        f"Donor {donor.facility.code} cold chain unverified",
+    ):
+        return False
+    if _block_if(
+        not arc.cold_chain_capable,
+        blocks,
+        donor.facility.id,
+        dest.facility.id,
+        "LANE_NO_COLD_CHAIN",
+        f"Lane {donor.facility.code}->{dest.facility.code} lacks cold chain",
+    ):
+        return False
+    if hub is not None and _block_if(
+        not _has_verified_fridge(hub),
+        blocks,
+        donor.facility.id,
+        dest.facility.id,
+        "HUB_COLD_CHAIN_UNVERIFIED",
+        f"Relay hub {hub.facility.code} cold chain unverified",
+    ):
+        return False
+    return not _block_if(
+        not _has_verified_fridge(dest),
+        blocks,
+        donor.facility.id,
+        dest.facility.id,
+        "COLD_CHAIN_UNVERIFIED",
+        f"{dest.facility.code} fridge unverified; emergency cold-box required",
+    )
+
+
 def _is_arc_feasible(
     med: Medicine,
     donor: FacilityMedicineState,
@@ -163,83 +247,67 @@ def _is_arc_feasible(
     arc: _ArcCandidate,
     blocks: list[GuardrailBlock],
 ) -> bool:
-    if donor.position.outbound_frozen or donor.confidence < 0.60:
-        blocks.append(
-            GuardrailBlock(
-                donor.facility.id,
-                dest.facility.id,
-                "LOW_CONFIDENCE_QUARANTINED",
-                f"{donor.facility.code} outbound frozen (confidence={donor.confidence:.2f})",
-            )
-        )
+    """Verify operational guardrails (confidence, cold-chain, licensing) for an arc."""
+    if _block_if(
+        donor.position.outbound_frozen or donor.confidence < 0.60,
+        blocks,
+        donor.facility.id,
+        dest.facility.id,
+        "LOW_CONFIDENCE_QUARANTINED",
+        f"{donor.facility.code} outbound frozen (confidence={donor.confidence:.2f})",
+    ):
         return False
-    if dest.confidence < 0.60:
-        blocks.append(
-            GuardrailBlock(
-                donor.facility.id,
-                dest.facility.id,
-                "RECIPIENT_LOW_CONFIDENCE",
-                f"{dest.facility.code} confidence {dest.confidence:.2f} < 0.60",
-            )
-        )
+    if _block_if(
+        dest.confidence < 0.60,
+        blocks,
+        donor.facility.id,
+        dest.facility.id,
+        "RECIPIENT_LOW_CONFIDENCE",
+        f"{dest.facility.code} confidence {dest.confidence:.2f} < 0.60",
+    ):
         return False
-    if med.requires_cold_chain:
-        if not (donor.facility.has_cold_chain and donor.facility.is_cold_chain_verified):
-            blocks.append(
-                GuardrailBlock(
-                    donor.facility.id,
-                    dest.facility.id,
-                    "COLD_CHAIN_UNVERIFIED",
-                    f"Donor {donor.facility.code} cold chain unverified",
-                )
-            )
-            return False
-        if not arc.cold_chain_capable:
-            blocks.append(
-                GuardrailBlock(
-                    donor.facility.id,
-                    dest.facility.id,
-                    "LANE_NO_COLD_CHAIN",
-                    f"Lane {donor.facility.code}->{dest.facility.code} lacks cold chain",
-                )
-            )
-            return False
-        if hub is not None and not (
-            hub.facility.has_cold_chain and hub.facility.is_cold_chain_verified
-        ):
-            blocks.append(
-                GuardrailBlock(
-                    donor.facility.id,
-                    dest.facility.id,
-                    "HUB_COLD_CHAIN_UNVERIFIED",
-                    f"Relay hub {hub.facility.code} cold chain unverified",
-                )
-            )
-            return False
-        if not (dest.facility.has_cold_chain and dest.facility.is_cold_chain_verified):
-            blocks.append(
-                GuardrailBlock(
-                    donor.facility.id,
-                    dest.facility.id,
-                    "COLD_CHAIN_UNVERIFIED",
-                    f"{dest.facility.code} fridge unverified; emergency cold-box required",
-                )
-            )
-            return False
+    if med.requires_cold_chain and not _is_cold_chain_feasible(donor, dest, hub, arc, blocks):
+        return False
     if med.is_controlled:
-        if not dest.facility.is_controlled_licensed:
-            blocks.append(
-                GuardrailBlock(
-                    donor.facility.id,
-                    dest.facility.id,
-                    "CONTROLLED_UNLICENSED",
-                    f"Recipient {dest.facility.code} not licensed for controlled medicine",
-                )
-            )
+        if _block_if(
+            not dest.facility.is_controlled_licensed,
+            blocks,
+            donor.facility.id,
+            dest.facility.id,
+            "CONTROLLED_UNLICENSED",
+            f"Recipient {dest.facility.code} not licensed for controlled medicine",
+        ):
             return False
         if hub is not None and not hub.facility.is_controlled_licensed:
             return False
     return True
+
+
+def _build_candidate_transfer(
+    medicine_id: UUID,
+    arc: _ArcCandidate,
+    batch: InventoryBatch,
+    donor_state: FacilityMedicineState,
+    qty: int,
+) -> CandidateTransfer:
+    """Create a CandidateTransfer and compute donor expiry wastage prevented."""
+    proj_exp = donor_state.projected_expiry_by_batch.get(batch.id, 0.0)
+    saved = min(float(qty), proj_exp)
+    return CandidateTransfer(
+        medicine_id=medicine_id,
+        from_facility_id=arc.donor_id,
+        to_facility_id=arc.dest_id,
+        via_relay_facility_id=arc.hub_id,
+        relay_corridor_id=arc.relay_corridor_id,
+        lane_id=arc.arc_id,
+        batch_id=batch.id,
+        batch_number=batch.batch_number,
+        quantity_base=qty,
+        transit_days=arc.transit_days,
+        distance_km=arc.distance_km,
+        transport_cost=round(arc.fixed_cost + arc.cost_per_unit * qty, 2),
+        donor_wastage_saved_units=round(saved, 2),
+    )
 
 
 def greedy_atp_fallback(
@@ -253,24 +321,21 @@ def greedy_atp_fallback(
 ) -> tuple[CandidateTransfer, ...]:
     """Deterministic ATP-bounded greedy fallback when MILP times out without incumbent."""
     remaining_atp = dict(atp_by_donor)
-    remaining_batch: dict[UUID, int] = {
+    remaining_batch = {
         b.id: b.unreserved_base
         for s in states_by_id.values()
         for b in s.batches
         if not b.is_quarantined
     }
-    remaining_def = {k: max(0, math.ceil(v)) for k, v in deficit_by_dest.items()}
-
-    # Prioritize recipients with lowest DOS
     ordered_dests = sorted(
-        remaining_def.keys(),
+        deficit_by_dest.keys(),
         key=lambda d_id: (
             states_by_id[d_id].position.on_hand_base / max(0.05, states_by_id[d_id].daily_demand)
         ),
     )
     transfers: list[CandidateTransfer] = []
     for dest_id in ordered_dests:
-        need = remaining_def[dest_id]
+        need = max(0, math.ceil(deficit_by_dest[dest_id]))
         if need <= 0:
             continue
         dest_arcs = sorted(
@@ -280,120 +345,103 @@ def greedy_atp_fallback(
         for arc in dest_arcs:
             if need <= 0:
                 break
-            donor_state = states_by_id[arc.donor_id]
-            avail_atp = remaining_atp.get(arc.donor_id, 0)
-            if avail_atp <= 0:
-                continue
-            batches = sorted(
-                (
-                    b
-                    for b in donor_state.batches
-                    if not b.is_quarantined and remaining_batch[b.id] > 0
-                ),
-                key=lambda b: b.expiry_date,
+            need = _allocate_greedy_arc(
+                medicine.id,
+                arc,
+                states_by_id[arc.donor_id],
+                need,
+                remaining_atp,
+                remaining_batch,
+                today,
+                min_arrival_shelf_life,
+                transfers,
             )
-            arc_cap = arc.max_units
-            for batch in batches:
-                if need <= 0 or avail_atp <= 0 or arc_cap <= 0:
-                    break
-                arr_days = (batch.expiry_date - today).days - arc.transit_days
-                if arr_days < min_arrival_shelf_life:
-                    continue
-                qty = min(need, avail_atp, remaining_batch[batch.id], arc_cap)
-                if qty < arc.min_lot:
-                    continue
-                remaining_atp[arc.donor_id] -= qty
-                avail_atp -= qty
-                remaining_batch[batch.id] -= qty
-                arc_cap -= qty
-                need -= qty
-                proj_exp = donor_state.projected_expiry_by_batch.get(batch.id, 0.0)
-                saved = min(float(qty), proj_exp)
-                transfers.append(
-                    CandidateTransfer(
-                        medicine_id=medicine.id,
-                        from_facility_id=arc.donor_id,
-                        to_facility_id=dest_id,
-                        via_relay_facility_id=arc.hub_id,
-                        relay_corridor_id=arc.relay_corridor_id,
-                        lane_id=arc.arc_id,
-                        batch_id=batch.id,
-                        batch_number=batch.batch_number,
-                        quantity_base=qty,
-                        transit_days=arc.transit_days,
-                        distance_km=arc.distance_km,
-                        transport_cost=round(arc.fixed_cost + arc.cost_per_unit * qty, 2),
-                        donor_wastage_saved_units=round(saved, 2),
-                    )
-                )
     return tuple(transfers)
 
 
-def solve_stage1_medicine(
-    medicine: Medicine,
-    facility_states: tuple[FacilityMedicineState, ...],
-    direct_lanes: tuple[TransportLane, ...],
-    relay_corridors: tuple[RelayCorridor, ...],
+def _allocate_greedy_arc(
+    medicine_id: UUID,
+    arc: _ArcCandidate,
+    donor_state: FacilityMedicineState,
+    need: int,
+    remaining_atp: dict[UUID, int],
+    remaining_batch: dict[UUID, int],
     today: date,
-    solver: SolverPort,
-    shadow_penalties: dict[UUID, float] | None = None,
-    min_arrival_shelf_life: int = 3,
-) -> Stage1Result:
-    """Build and solve Stage-1 MILP for a single medicine (with greedy ATP fallback)."""
-    penalties = shadow_penalties or {}
-    horizon = medicine.horizon_days
-    states_by_id = {s.facility.id: s for s in facility_states}
-    blocks: list[GuardrailBlock] = []
+    min_arrival_shelf_life: int,
+    transfers: list[CandidateTransfer],
+) -> int:
+    """Allocate FEFO batches greedily along one candidate arc and return remaining need."""
+    avail_atp = remaining_atp.get(arc.donor_id, 0)
+    if avail_atp <= 0:
+        return need
+    batches = sorted(
+        (b for b in donor_state.batches if not b.is_quarantined and remaining_batch[b.id] > 0),
+        key=lambda b: b.expiry_date,
+    )
+    arc_cap = arc.max_units
+    for batch in batches:
+        if need <= 0 or avail_atp <= 0 or arc_cap <= 0:
+            break
+        if (batch.expiry_date - today).days - arc.transit_days < min_arrival_shelf_life:
+            continue
+        qty = min(need, avail_atp, remaining_batch[batch.id], arc_cap)
+        if qty < arc.min_lot:
+            continue
+        remaining_atp[arc.donor_id] -= qty
+        avail_atp -= qty
+        remaining_batch[batch.id] -= qty
+        arc_cap -= qty
+        need -= qty
+        transfers.append(_build_candidate_transfer(medicine_id, arc, batch, donor_state, qty))
+    return need
 
+
+def _partition_donors_and_recipients(
+    facility_states: tuple[FacilityMedicineState, ...],
+    horizon: int,
+    blocks: list[GuardrailBlock],
+) -> tuple[dict[UUID, int], dict[UUID, float]]:
+    """Classify each facility into surplus donor ATP or recipient demand deficit."""
     atp_by_donor: dict[UUID, int] = {}
     deficit_by_dest: dict[UUID, float] = {}
-
     for st in facility_states:
         need_h = st.daily_demand * horizon + float(st.safety_stock)
-        avail_for_atp = float(st.position.on_hand_base - st.position.reserved_base)
-        atp_raw = avail_for_atp - need_h
+        atp_raw = float(st.position.on_hand_base - st.position.reserved_base) - need_h
         if atp_raw >= 1.0:
-            if st.position.outbound_frozen or st.confidence < 0.60:
-                blocks.append(
-                    GuardrailBlock(
-                        st.facility.id,
-                        None,
-                        "LOW_CONFIDENCE_QUARANTINED",
-                        f"{st.facility.code} outbound frozen (conf={st.confidence:.2f})",
-                    )
-                )
-            else:
+            if not _block_if(
+                st.position.outbound_frozen or st.confidence < 0.60,
+                blocks,
+                st.facility.id,
+                None,
+                "LOW_CONFIDENCE_QUARANTINED",
+                f"{st.facility.code} outbound frozen (conf={st.confidence:.2f})",
+            ):
                 atp_by_donor[st.facility.id] = math.floor(atp_raw)
         else:
-            avail_with_transit = float(st.position.on_hand_base + st.position.in_transit_base)
-            gap = need_h - avail_with_transit
+            gap = need_h - float(st.position.on_hand_base + st.position.in_transit_base)
             if gap > 0.0:
                 deficit_by_dest[st.facility.id] = gap
-            if atp_raw < 0.0:
-                blocks.append(
-                    GuardrailBlock(
-                        st.facility.id,
-                        None,
-                        "DONOR_NEGATIVE_ATP",
-                        f"{st.facility.code} excluded as donor (ATP={atp_raw:.1f} < 0)",
-                    )
-                )
+            _block_if(
+                atp_raw < 0.0,
+                blocks,
+                st.facility.id,
+                None,
+                "DONOR_NEGATIVE_ATP",
+                f"{st.facility.code} excluded as donor (ATP={atp_raw:.1f} < 0)",
+            )
+    return atp_by_donor, deficit_by_dest
 
-    if not atp_by_donor or not deficit_by_dest:
-        return Stage1Result(
-            medicine_id=medicine.id,
-            transfers=(),
-            guardrail_blocks=tuple(blocks),
-            used_greedy_fallback=False,
-            solve_time_ms=0.0,
-            solver_name="pruned-no-imbalance",
-            objective_value=0.0,
-            weighted_wastage=0.0,
-            total_donor_wastage=0.0,
-            total_recipient_overstock_wastage=0.0,
-        )
 
-    # Collect feasible direct arcs; add 2-hop Vital relays if destination lacks direct arc
+def _collect_feasible_arcs(
+    medicine: Medicine,
+    states_by_id: dict[UUID, FacilityMedicineState],
+    direct_lanes: tuple[TransportLane, ...],
+    relay_corridors: tuple[RelayCorridor, ...],
+    atp_by_donor: dict[UUID, int],
+    deficit_by_dest: dict[UUID, float],
+    blocks: list[GuardrailBlock],
+) -> list[_ArcCandidate]:
+    """Build feasible 1-hop arcs and conditional 2-hop Vital relay arcs."""
     feasible_arcs: list[_ArcCandidate] = []
     dests_with_direct: set[UUID] = set()
 
@@ -430,9 +478,8 @@ def solve_stage1_medicine(
             if (
                 rc.donor_facility_id not in atp_by_donor
                 or rc.dest_facility_id not in deficit_by_dest
+                or rc.dest_facility_id in dests_with_direct
             ):
-                continue
-            if rc.dest_facility_id in dests_with_direct:
                 continue
             hub_st = states_by_id.get(rc.hub_facility_id)
             if hub_st is None:
@@ -460,250 +507,294 @@ def solve_stage1_medicine(
                 blocks,
             ):
                 feasible_arcs.append(cand)
+    return feasible_arcs
 
-    if not feasible_arcs:
-        return Stage1Result(
-            medicine_id=medicine.id,
-            transfers=(),
-            guardrail_blocks=tuple(blocks),
-            used_greedy_fallback=False,
-            solve_time_ms=0.0,
-            solver_name="pruned-no-feasible-arcs",
-            objective_value=0.0,
-            weighted_wastage=0.0,
-            total_donor_wastage=0.0,
-            total_recipient_overstock_wastage=0.0,
-        )
 
-    # Index decision variables cleanly
-    # 1. x_{a,b} (int), y_{a,b} (bin) for each feasible (arc, eligible donor batch)
-    obj: list[float] = []
-    lb: list[float] = []
-    ub: list[float] = []
-    integrality: list[int] = []
-    constraints: list[LinearConstraint] = []
+class _Stage1MilpBuilder:
+    """Cohesive MILP model builder for per-medicine batch-level redistribution."""
 
-    def add_var(c: float, l_b: float, u_b: float, is_int: int) -> int:
-        idx = len(obj)
-        obj.append(c)
-        lb.append(l_b)
-        ub.append(u_b)
-        integrality.append(is_int)
+    def __init__(
+        self,
+        medicine: Medicine,
+        states_by_id: dict[UUID, FacilityMedicineState],
+        atp_by_donor: dict[UUID, int],
+        deficit_by_dest: dict[UUID, float],
+        feasible_arcs: list[_ArcCandidate],
+        penalties: dict[UUID, float],
+        today: date,
+        min_arrival_shelf_life: int,
+    ) -> None:
+        self.medicine = medicine
+        self.states_by_id = states_by_id
+        self.atp_by_donor = atp_by_donor
+        self.deficit_by_dest = deficit_by_dest
+        self.feasible_arcs = feasible_arcs
+        self.penalties = penalties
+        self.today = today
+        self.min_arrival_shelf_life = min_arrival_shelf_life
+
+        self.obj: list[float] = []
+        self.lb: list[float] = []
+        self.ub: list[float] = []
+        self.integrality: list[int] = []
+        self.constraints: list[LinearConstraint] = []
+
+        self.z_vars: dict[UUID, int] = {}
+        self.ab_pairs: list[tuple[_ArcCandidate, InventoryBatch, int]] = []
+        self.arc_flow_vars: dict[UUID, list[int]] = {a.arc_id: [] for a in feasible_arcs}
+        self.donor_out_vars: dict[UUID, list[int]] = {d_id: [] for d_id in atp_by_donor}
+        self.batch_out_vars: dict[UUID, list[int]] = {}
+        self.dest_in_vars: dict[UUID, list[int]] = {r_id: [] for r_id in deficit_by_dest}
+        self.dest_incoming_batches: dict[UUID, list[tuple[int, int]]] = {
+            r_id: [] for r_id in deficit_by_dest
+        }
+        self.e_vars: list[int] = []
+        self.w_vars: list[int] = []
+
+    def add_var(self, c: float, l_b: float, u_b: float, is_int: int) -> int:
+        idx = len(self.obj)
+        self.obj.append(c)
+        self.lb.append(l_b)
+        self.ub.append(u_b)
+        self.integrality.append(is_int)
         return idx
 
-    z_vars: dict[UUID, int] = {}
-    for arc in feasible_arcs:
-        if arc.arc_id not in z_vars:
-            fixed = arc.fixed_cost + penalties.get(arc.arc_id, 0.0)
-            z_vars[arc.arc_id] = add_var(fixed, 0.0, 1.0, 1)
+    def populate_flow_variables(self) -> bool:
+        """Create binary arc selectors and integer semi-continuous batch flow variables."""
+        for arc in self.feasible_arcs:
+            if arc.arc_id not in self.z_vars:
+                fixed = arc.fixed_cost + self.penalties.get(arc.arc_id, 0.0)
+                self.z_vars[arc.arc_id] = self.add_var(fixed, 0.0, 1.0, 1)
 
-    ab_pairs: list[tuple[_ArcCandidate, InventoryBatch, int, int, int]] = []
-    arc_flow_vars: dict[UUID, list[int]] = {arc.arc_id: [] for arc in feasible_arcs}
-    donor_out_vars: dict[UUID, list[int]] = {d_id: [] for d_id in atp_by_donor}
-    batch_out_vars: dict[UUID, list[int]] = {}
-    dest_in_vars: dict[UUID, list[int]] = {r_id: [] for r_id in deficit_by_dest}
-    dest_incoming_batches: dict[UUID, list[tuple[int, int]]] = {
-        r_id: [] for r_id in deficit_by_dest
-    }  # (deadline_days, x_idx)
+        med_cap_override = self.medicine.max_transfer_units_per_dispatch
+        for arc in self.feasible_arcs:
+            donor_st = self.states_by_id[arc.donor_id]
+            for batch in donor_st.batches:
+                if batch.is_quarantined or batch.unreserved_base <= 0:
+                    continue
+                arr_deadline = (batch.expiry_date - self.today).days - arc.transit_days
+                if arr_deadline < self.min_arrival_shelf_life:
+                    continue
+                med_cap = med_cap_override if med_cap_override is not None else arc.max_units
+                max_flow = min(
+                    arc.max_units,
+                    med_cap,
+                    batch.unreserved_base,
+                    self.atp_by_donor[arc.donor_id],
+                )
+                if max_flow < arc.min_lot:
+                    continue
+                self._register_arc_batch_var(arc, batch, arr_deadline, max_flow)
 
-    eps_dist = 1e-4
-    for arc in feasible_arcs:
-        donor_st = states_by_id[arc.donor_id]
-        for batch in donor_st.batches:
-            if batch.is_quarantined or batch.unreserved_base <= 0:
-                continue
-            arr_deadline_days = (batch.expiry_date - today).days - arc.transit_days
-            if arr_deadline_days < min_arrival_shelf_life:
-                continue
-            med_cap = (
-                medicine.max_transfer_units_per_dispatch
-                if medicine.max_transfer_units_per_dispatch is not None
-                else arc.max_units
-            )
-            max_flow = min(
-                arc.max_units,
-                med_cap,
-                batch.unreserved_base,
-                atp_by_donor[arc.donor_id],
-            )
-            if max_flow < arc.min_lot:
-                continue
+        return bool(self.ab_pairs)
 
-            days_to_exp = max(0, (batch.expiry_date - today).days)
-            fefo_tie_break = 1e-4 * float(days_to_exp)
-            x_idx = add_var(arc.cost_per_unit + fefo_tie_break, 0.0, float(max_flow), 1)
-            y_idx = add_var(0.05 + eps_dist * arc.distance_km, 0.0, 1.0, 1)
-            ab_pairs.append((arc, batch, x_idx, y_idx, arr_deadline_days))
-            arc_flow_vars[arc.arc_id].append(x_idx)
-            donor_out_vars[arc.donor_id].append(x_idx)
-            batch_out_vars.setdefault(batch.id, []).append(x_idx)
-            dest_in_vars[arc.dest_id].append(x_idx)
-            dest_incoming_batches[arc.dest_id].append((arr_deadline_days, x_idx))
+    def _register_arc_batch_var(
+        self, arc: _ArcCandidate, batch: InventoryBatch, arr_deadline: int, max_flow: int
+    ) -> None:
+        days_to_exp = max(0, (batch.expiry_date - self.today).days)
+        x_idx = self.add_var(arc.cost_per_unit + 1e-4 * float(days_to_exp), 0.0, float(max_flow), 1)
+        y_idx = self.add_var(0.05 + 1e-4 * arc.distance_km, 0.0, 1.0, 1)
+        self.ab_pairs.append((arc, batch, x_idx))
+        self.arc_flow_vars[arc.arc_id].append(x_idx)
+        self.donor_out_vars[arc.donor_id].append(x_idx)
+        self.batch_out_vars.setdefault(batch.id, []).append(x_idx)
+        self.dest_in_vars[arc.dest_id].append(x_idx)
+        self.dest_incoming_batches[arc.dest_id].append((arr_deadline, x_idx))
 
-            # Semi-continuous bounds: L_min * y <= x <= max_flow * y, and y <= z_a
-            constraints.append(
-                LinearConstraint((x_idx, y_idx), (1.0, -float(arc.min_lot)), 0.0, float("inf"))
-            )
-            constraints.append(
-                LinearConstraint((x_idx, y_idx), (1.0, -float(max_flow)), float("-inf"), 0.0)
-            )
-            constraints.append(
-                LinearConstraint((y_idx, z_vars[arc.arc_id]), (1.0, -1.0), float("-inf"), 0.0)
-            )
-
-    if not ab_pairs:
-        return Stage1Result(
-            medicine_id=medicine.id,
-            transfers=(),
-            guardrail_blocks=tuple(blocks),
-            used_greedy_fallback=False,
-            solve_time_ms=0.0,
-            solver_name="pruned-no-eligible-batches",
-            objective_value=0.0,
-            weighted_wastage=0.0,
-            total_donor_wastage=0.0,
-            total_recipient_overstock_wastage=0.0,
+        self.constraints.append(
+            LinearConstraint((x_idx, y_idx), (1.0, -float(arc.min_lot)), 0.0, float("inf"))
+        )
+        self.constraints.append(
+            LinearConstraint((x_idx, y_idx), (1.0, -float(max_flow)), float("-inf"), 0.0)
+        )
+        self.constraints.append(
+            LinearConstraint((y_idx, self.z_vars[arc.arc_id]), (1.0, -1.0), float("-inf"), 0.0)
         )
 
-    # Arc-level capacity across all batches: sum_b x_{a,b} <= U_lane * z_a
-    arc_by_id = {arc.arc_id: arc for arc in feasible_arcs}
-    for arc_id, x_list in arc_flow_vars.items():
-        if x_list:
-            med_cap = (
-                medicine.max_transfer_units_per_dispatch
-                if medicine.max_transfer_units_per_dispatch is not None
-                else arc_by_id[arc_id].max_units
-            )
-            arc_cap = float(min(arc_by_id[arc_id].max_units, med_cap))
-            constraints.append(
+    def add_capacity_and_supply_constraints(self) -> None:
+        """Enforce lane capacities, donor ATP safety stock floors, and lot conservation."""
+        arc_by_id = {arc.arc_id: arc for arc in self.feasible_arcs}
+        med_cap_override = self.medicine.max_transfer_units_per_dispatch
+        for arc_id, x_list in self.arc_flow_vars.items():
+            if not x_list:
+                continue
+            arc = arc_by_id[arc_id]
+            med_cap = med_cap_override if med_cap_override is not None else arc.max_units
+            arc_cap = float(min(arc.max_units, med_cap))
+            self.constraints.append(
                 LinearConstraint(
-                    tuple([*x_list, z_vars[arc_id]]),
+                    tuple([*x_list, self.z_vars[arc_id]]),
                     tuple([1.0 for _ in x_list] + [-arc_cap]),
                     float("-inf"),
                     0.0,
                 )
             )
-
-    # 2. Donor ATP safety-stock preservation & batch availability
-    for donor_id, x_list in donor_out_vars.items():
-        if x_list:
-            constraints.append(
+        for donor_id, x_list in self.donor_out_vars.items():
+            if x_list:
+                self.constraints.append(
+                    LinearConstraint(
+                        tuple(x_list),
+                        tuple(1.0 for _ in x_list),
+                        float("-inf"),
+                        float(self.atp_by_donor[donor_id]),
+                    )
+                )
+        for b_id, x_list in self.batch_out_vars.items():
+            donor_batch = next(
+                b for s in self.states_by_id.values() for b in s.batches if b.id == b_id
+            )
+            self.constraints.append(
                 LinearConstraint(
                     tuple(x_list),
                     tuple(1.0 for _ in x_list),
                     float("-inf"),
-                    float(atp_by_donor[donor_id]),
-                )
-            )
-    for b_id, x_list in batch_out_vars.items():
-        donor_batch = next(
-            b for s in states_by_id.values() for b in s.batches if b.id == b_id
-        )
-        constraints.append(
-            LinearConstraint(
-                tuple(x_list),
-                tuple(1.0 for _ in x_list),
-                float("-inf"),
-                float(donor_batch.unreserved_base),
-            )
-        )
-
-    # 3. Deficit balance with proportional inverse-DOS Tier-1 priority when ATP is scarce
-    pi_short = 50.0 * max(1.0, medicine.unit_cost)
-    total_atp = float(sum(atp_by_donor.values()))
-    total_deficit = float(sum(deficit_by_dest.values()))
-    inv_dos = {
-        r_id: 1.0
-        / max(
-            0.25,
-            states_by_id[r_id].position.on_hand_base / max(0.05, states_by_id[r_id].daily_demand),
-        )
-        for r_id in deficit_by_dest
-    }
-    sum_inv_dos = sum(inv_dos.values())
-
-    for r_id, gap in deficit_by_dest.items():
-        d_rate = max(1.0, states_by_id[r_id].daily_demand)
-        base_pen = medicine.ven_class.weight * pi_short / d_rate
-        if total_atp < total_deficit and sum_inv_dos > 0.0:
-            tier1_cap = min(gap, round(total_atp * (inv_dos[r_id] / sum_inv_dos)))
-        else:
-            tier1_cap = gap
-        tier2_cap = max(0.0, gap - tier1_cap)
-
-        u1_idx = add_var(base_pen, 0.0, float(tier1_cap), 0)
-        u2_idx = add_var(base_pen * 0.75, 0.0, float(tier2_cap), 0)
-        x_in = dest_in_vars[r_id]
-        if x_in:
-            constraints.append(
-                LinearConstraint(
-                    tuple([*x_in, u1_idx, u2_idx]),
-                    tuple([1.0 for _ in x_in] + [1.0, 1.0]),
-                    float(gap),
-                    float("inf"),
+                    float(donor_batch.unreserved_base),
                 )
             )
 
-    # 4. Donor expiry rescue balance: sum_out(x_{a,b}) + e_{i,b} >= E_proj_{i,b}
-    pi_exp = 1.0 * max(1.0, medicine.unit_cost)
-    pi_rec_exp = 1.5 * pi_exp
-    e_vars: list[tuple[int, float]] = []  # (var_idx, coeff)
-    for donor_id in atp_by_donor:
-        donor_st = states_by_id[donor_id]
-        for batch in donor_st.batches:
-            e_proj = donor_st.projected_expiry_by_batch.get(batch.id, 0.0)
-            if e_proj <= 0.0:
+    def add_deficit_and_wastage_constraints(self) -> None:
+        """Add piecewise inverse-DOS shortage penalties and asymmetric expiry wastage balance."""
+        pi_short = 50.0 * max(1.0, self.medicine.unit_cost)
+        total_atp = float(sum(self.atp_by_donor.values()))
+        total_deficit = float(sum(self.deficit_by_dest.values()))
+        inv_dos = {
+            r_id: 1.0
+            / max(
+                0.25,
+                self.states_by_id[r_id].position.on_hand_base
+                / max(0.05, self.states_by_id[r_id].daily_demand),
+            )
+            for r_id in self.deficit_by_dest
+        }
+        sum_inv_dos = sum(inv_dos.values())
+
+        for r_id, gap in self.deficit_by_dest.items():
+            d_rate = max(1.0, self.states_by_id[r_id].daily_demand)
+            base_pen = self.medicine.ven_class.weight * pi_short / d_rate
+            tier1_cap = (
+                min(gap, round(total_atp * (inv_dos[r_id] / sum_inv_dos)))
+                if total_atp < total_deficit and sum_inv_dos > 0.0
+                else gap
+            )
+            tier2_cap = max(0.0, gap - tier1_cap)
+            u1_idx = self.add_var(base_pen, 0.0, float(tier1_cap), 0)
+            u2_idx = self.add_var(base_pen * 0.75, 0.0, float(tier2_cap), 0)
+            x_in = self.dest_in_vars[r_id]
+            if x_in:
+                self.constraints.append(
+                    LinearConstraint(
+                        tuple([*x_in, u1_idx, u2_idx]),
+                        tuple([1.0 for _ in x_in] + [1.0, 1.0]),
+                        float(gap),
+                        float("inf"),
+                    )
+                )
+
+        pi_exp = 1.0 * max(1.0, self.medicine.unit_cost)
+        for donor_id in self.atp_by_donor:
+            donor_st = self.states_by_id[donor_id]
+            for batch in donor_st.batches:
+                e_proj = donor_st.projected_expiry_by_batch.get(batch.id, 0.0)
+                if e_proj <= 0.0:
+                    continue
+                e_idx = self.add_var(pi_exp, 0.0, float(e_proj), 0)
+                self.e_vars.append(e_idx)
+                x_list = self.batch_out_vars.get(batch.id, [])
+                self.constraints.append(
+                    LinearConstraint(
+                        tuple([*x_list, e_idx]),
+                        tuple([1.0 for _ in x_list] + [1.0]),
+                        float(e_proj),
+                        float("inf"),
+                    )
+                )
+
+        # Erratum #5: cumulative bucketed recipient overstock guard (1.5x penalty)
+        pi_rec_exp = 1.5 * pi_exp
+        for r_id, incoming in self.dest_incoming_batches.items():
+            if not incoming:
                 continue
-            e_idx = add_var(pi_exp, 0.0, float(e_proj), 0)
-            e_vars.append((e_idx, pi_exp))
-            x_list = batch_out_vars.get(batch.id, [])
-            constraints.append(
-                LinearConstraint(
-                    tuple([*x_list, e_idx]),
-                    tuple([1.0 for _ in x_list] + [1.0]),
-                    float(e_proj),
-                    float("inf"),
+            dest_st = self.states_by_id[r_id]
+            for dl in sorted({dl for dl, _ in incoming}):
+                existing_before = sum(
+                    b.unreserved_base
+                    for b in dest_st.batches
+                    if not b.is_quarantined and (b.expiry_date - self.today).days <= dl
                 )
-            )
-
-    # 5. Cumulative bucketed recipient overstock expiry guard (Erratum #5)
-    # T_k = expiry_b - transit_a; recipient's existing <= T_k stock is consumed first.
-    w_vars: list[int] = []
-    for r_id, incoming in dest_incoming_batches.items():
-        if not incoming:
-            continue
-        dest_st = states_by_id[r_id]
-        distinct_deadlines = sorted({dl for dl, _ in incoming})
-        for dl in distinct_deadlines:
-            existing_before = sum(
-                b.unreserved_base
-                for b in dest_st.batches
-                if not b.is_quarantined and (b.expiry_date - today).days <= dl
-            )
-            absorbable = max(0.0, dest_st.daily_demand * max(0, dl) - float(existing_before))
-            bucket_x = [x_idx for batch_dl, x_idx in incoming if batch_dl <= dl]
-            w_idx = add_var(pi_rec_exp, 0.0, float("inf"), 0)
-            w_vars.append(w_idx)
-            constraints.append(
-                LinearConstraint(
-                    tuple([*bucket_x, w_idx]),
-                    tuple([1.0 for _ in bucket_x] + [-1.0]),
-                    float("-inf"),
-                    absorbable,
+                absorbable = max(0.0, dest_st.daily_demand * max(0, dl) - float(existing_before))
+                bucket_x = [x_idx for batch_dl, x_idx in incoming if batch_dl <= dl]
+                w_idx = self.add_var(pi_rec_exp, 0.0, float("inf"), 0)
+                self.w_vars.append(w_idx)
+                self.constraints.append(
+                    LinearConstraint(
+                        tuple([*bucket_x, w_idx]),
+                        tuple([1.0 for _ in bucket_x] + [-1.0]),
+                        float("-inf"),
+                        absorbable,
+                    )
                 )
-            )
 
-    spec = MilpSpec(
-        num_vars=len(obj),
-        objective_coeffs=tuple(obj),
-        lower_bounds=tuple(lb),
-        upper_bounds=tuple(ub),
-        integrality=tuple(integrality),
-        constraints=tuple(constraints),
-        time_limit_ms=300,
-        relative_mip_gap=1e-6,
+    def build_spec(self) -> MilpSpec:
+        """Assemble immutable MilpSpec for the solver port."""
+        return MilpSpec(
+            num_vars=len(self.obj),
+            objective_coeffs=tuple(self.obj),
+            lower_bounds=tuple(self.lb),
+            upper_bounds=tuple(self.ub),
+            integrality=tuple(self.integrality),
+            constraints=tuple(self.constraints),
+            time_limit_ms=300,
+            relative_mip_gap=1e-6,
+        )
+
+
+def solve_stage1_medicine(
+    medicine: Medicine,
+    facility_states: tuple[FacilityMedicineState, ...],
+    direct_lanes: tuple[TransportLane, ...],
+    relay_corridors: tuple[RelayCorridor, ...],
+    today: date,
+    solver: SolverPort,
+    shadow_penalties: dict[UUID, float] | None = None,
+    min_arrival_shelf_life: int = 3,
+) -> Stage1Result:
+    """Build and solve Stage-1 MILP for a single medicine (with greedy ATP fallback)."""
+    states_by_id = {s.facility.id: s for s in facility_states}
+    blocks: list[GuardrailBlock] = []
+    atp_by_donor, deficit_by_dest = _partition_donors_and_recipients(
+        facility_states, medicine.horizon_days, blocks
     )
-    sol = solver.solve(spec)
+    if not atp_by_donor or not deficit_by_dest:
+        return _empty_stage1_result(medicine.id, blocks, "pruned-no-imbalance")
+
+    feasible_arcs = _collect_feasible_arcs(
+        medicine,
+        states_by_id,
+        direct_lanes,
+        relay_corridors,
+        atp_by_donor,
+        deficit_by_dest,
+        blocks,
+    )
+    if not feasible_arcs:
+        return _empty_stage1_result(medicine.id, blocks, "pruned-no-feasible-arcs")
+
+    builder = _Stage1MilpBuilder(
+        medicine=medicine,
+        states_by_id=states_by_id,
+        atp_by_donor=atp_by_donor,
+        deficit_by_dest=deficit_by_dest,
+        feasible_arcs=feasible_arcs,
+        penalties=shadow_penalties or {},
+        today=today,
+        min_arrival_shelf_life=min_arrival_shelf_life,
+    )
+    if not builder.populate_flow_variables():
+        return _empty_stage1_result(medicine.id, blocks, "pruned-no-eligible-batches")
+
+    builder.add_capacity_and_supply_constraints()
+    builder.add_deficit_and_wastage_constraints()
+    sol = solver.solve(builder.build_spec())
 
     if not sol.feasible:
         fb_transfers = greedy_atp_fallback(
@@ -722,40 +813,18 @@ def solve_stage1_medicine(
             total_recipient_overstock_wastage=0.0,
         )
 
-    transfers: list[CandidateTransfer] = []
-    for arc, batch, x_idx, _, _ in ab_pairs:
-        qty = round(sol.variable_values[x_idx])
-        if qty <= 0:
-            continue
-        donor_st = states_by_id[arc.donor_id]
-        proj_exp = donor_st.projected_expiry_by_batch.get(batch.id, 0.0)
-        saved = min(float(qty), proj_exp)
-        transfers.append(
-            CandidateTransfer(
-                medicine_id=medicine.id,
-                from_facility_id=arc.donor_id,
-                to_facility_id=arc.dest_id,
-                via_relay_facility_id=arc.hub_id,
-                relay_corridor_id=arc.relay_corridor_id,
-                lane_id=arc.arc_id,
-                batch_id=batch.id,
-                batch_number=batch.batch_number,
-                quantity_base=qty,
-                transit_days=arc.transit_days,
-                distance_km=arc.distance_km,
-                transport_cost=round(arc.fixed_cost + arc.cost_per_unit * qty, 2),
-                donor_wastage_saved_units=round(saved, 2),
-            )
-        )
-
-    total_donor_wastage = sum(sol.variable_values[idx] for idx, _ in e_vars)
-    # Recipient overstock wastage across buckets is bounded by max bucket w_idx per recipient
-    total_rec_wastage = sum(sol.variable_values[idx] for idx in w_vars)
+    transfers = tuple(
+        _build_candidate_transfer(medicine.id, arc, batch, states_by_id[arc.donor_id], qty)
+        for arc, batch, x_idx in builder.ab_pairs
+        if (qty := round(sol.variable_values[x_idx])) > 0
+    )
+    total_donor_wastage = sum(sol.variable_values[idx] for idx in builder.e_vars)
+    total_rec_wastage = sum(sol.variable_values[idx] for idx in builder.w_vars)
     weighted_wastage = total_donor_wastage + 1.5 * total_rec_wastage
 
     return Stage1Result(
         medicine_id=medicine.id,
-        transfers=tuple(transfers),
+        transfers=transfers,
         guardrail_blocks=tuple(blocks),
         used_greedy_fallback=False,
         solve_time_ms=sol.solve_time_ms,

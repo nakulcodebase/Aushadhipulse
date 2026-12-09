@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from typing import Any, Protocol
 from uuid import UUID
 
 from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.adapters.postgres.models import Base
+
+
+class _CursorConnection(Protocol):
+    def cursor(self) -> Any: ...
 
 
 def normalize_database_url(database_url: str) -> str:
@@ -38,8 +43,8 @@ def create_db_engine(database_url: str) -> Engine:
     engine = create_engine(normalized_url, **kwargs)
     if is_sqlite:
         @event.listens_for(engine, "connect")
-        def _set_sqlite_pragmas(dbapi_conn: object, _conn_record: object) -> None:
-            cursor = dbapi_conn.cursor()  # type: ignore[attr-defined]
+        def _set_sqlite_pragmas(dbapi_conn: _CursorConnection, _conn_record: object) -> None:
+            cursor = dbapi_conn.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
     return engine

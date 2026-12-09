@@ -45,6 +45,146 @@ def _generate_hawkes_outbreak_series(
     return y
 
 
+def _simulate_arm_medicine(
+    arm: str,
+    med: Medicine,
+    demand_mat: np.ndarray,
+    facilities: tuple[Facility, ...],
+    lanes: tuple[TransportLane, ...],
+    rng: np.random.Generator,
+    today: date,
+    days: int,
+    epidemic_failure: bool,
+    solver: HighsMilpSolverAdapter,
+    outcome: ArmOutcome,
+) -> None:
+    """Simulate daily FEFO consumption and weekly transfer/procurement for one arm & SKU."""
+    n_facilities = len(facilities)
+    stocks = np.array(
+        [120 if (epidemic_failure or i >= n_facilities // 3) else 900 for i in range(n_facilities)],
+        dtype=np.int64,
+    )
+    expiry_days = np.array(
+        [
+            20 if (not epidemic_failure and i < n_facilities // 3) else 120
+            for i in range(n_facilities)
+        ]
+    )
+    pipeline: list[list[tuple[int, int]]] = [[] for _ in range(n_facilities)]
+    fac_idx_by_id = {f.id: idx for idx, f in enumerate(facilities)}
+
+    for day in range(14, days):
+        for i in range(n_facilities):
+            arrived = [q for arr_d, q in pipeline[i] if arr_d == day]
+            if arrived:
+                stocks[i] += sum(arrived)
+                pipeline[i] = [(d, q) for d, q in pipeline[i] if d > day]
+
+        if day % 7 == 0:
+            _weekly_replenish(
+                arm,
+                med,
+                demand_mat,
+                facilities,
+                lanes,
+                fac_idx_by_id,
+                stocks,
+                expiry_days,
+                pipeline,
+                rng,
+                today,
+                day,
+                solver,
+                outcome,
+            )
+
+        for i in range(n_facilities):
+            outcome.total_demand_days += 1
+            need = int(demand_mat[i, day])
+            if stocks[i] < need:
+                outcome.stockout_days += 1
+            stocks[i] = max(0, stocks[i] - need)
+            if day == 14 + int(expiry_days[i]) and stocks[i] > 0:
+                expired = min(int(stocks[i]), 300)
+                outcome.expired_units += expired
+                stocks[i] -= expired
+
+
+def _weekly_replenish(
+    arm: str,
+    med: Medicine,
+    demand_mat: np.ndarray,
+    facilities: tuple[Facility, ...],
+    lanes: tuple[TransportLane, ...],
+    fac_idx_by_id: dict[object, int],
+    stocks: np.ndarray,
+    expiry_days: np.ndarray,
+    pipeline: list[list[tuple[int, int]]],
+    rng: np.random.Generator,
+    today: date,
+    day: int,
+    solver: HighsMilpSolverAdapter,
+    outcome: ArmOutcome,
+) -> None:
+    n_facilities = len(facilities)
+    use_forecast = arm in ("forecast_only", "full_system")
+    use_transfer = arm in ("transfer_only", "full_system")
+    pct = 65 if use_forecast else 50
+    est_rates = [
+        float(np.percentile(demand_mat[i, day - 14 : day], pct))
+        for i in range(n_facilities)
+    ]
+    z_mult = 2.33 if use_forecast else 1.0
+    ss_vals = [
+        int(np.ceil(z_mult * max(1.0, float(np.std(demand_mat[i, day - 14 : day]))) * 2.6))
+        for i in range(n_facilities)
+    ]
+
+    inbound_map = {i: 0 for i in range(n_facilities)}
+    if use_transfer:
+        states = tuple(
+            FacilityMedicineState(
+                facilities[i],
+                StockPosition(facilities[i].id, med.id, 1, int(stocks[i]), 0, 0, 0, None),
+                (
+                    InventoryBatch(
+                        uuid4(),
+                        facilities[i].id,
+                        med.id,
+                        f"B-{i}",
+                        int(stocks[i]),
+                        0,
+                        today + timedelta(days=int(expiry_days[i])),
+                    ),
+                ),
+                est_rates[i],
+                ss_vals[i],
+                0.95,
+            )
+            for i in range(n_facilities)
+        )
+        res = solve_stage1_medicine(med, states, lanes, (), today, solver)
+        for tr in res.transfers:
+            u = fac_idx_by_id[tr.from_facility_id]
+            v = fac_idx_by_id[tr.to_facility_id]
+            if stocks[u] >= tr.quantity_base:
+                stocks[u] -= tr.quantity_base
+                pipeline[v].append((day + 1, tr.quantity_base))
+                inbound_map[v] += tr.quantity_base
+                outcome.transfer_units += tr.quantity_base
+
+    for i in range(n_facilities):
+        target = est_rates[i] * 14.0 + ss_vals[i]
+        in_pipe = sum(q for _, q in pipeline[i])
+        offset = inbound_map[i] if arm == "full_system" else 0
+        gap = target - (stocks[i] + in_pipe + offset)
+        if gap > 0:
+            order_qty = int(np.ceil(gap / 50.0) * 50)
+            lt = max(2, round(float(rng.lognormal(mean=np.log(6.0), sigma=0.25))))
+            pipeline[i].append((day + lt, order_qty))
+            outcome.procurement_units += order_qty
+
+
 def _run_seed(
     seed: int, n_facilities: int, n_medicines: int, days: int, epidemic_failure: bool
 ) -> dict[str, ArmOutcome]:
@@ -100,128 +240,35 @@ def _run_seed(
         )
         base_rates = rng.uniform(4.0, 18.0, size=n_facilities)
         shock = 3.5 if epidemic_failure else 1.0
-        if epidemic_failure:
-            # Sustained district-wide epidemic surge across all clinics simultaneously
-            demand_mat = np.stack(
+        demand_mat = (
+            np.stack(
                 [
                     rng.poisson(base_rates[i] * shock * (1.0 + 0.02 * np.arange(days)))
                     for i in range(n_facilities)
                 ]
             ).astype(np.float64)
-        else:
-            demand_mat = np.stack(
+            if epidemic_failure
+            else np.stack(
                 [
                     _generate_hawkes_outbreak_series(rng, days, base_rates[i], shock)
                     for i in range(n_facilities)
                 ]
             )
-
-        for arm in outcomes:
-            # Initial stock: asymmetric surplus at first third unless epidemic_failure
-            stocks = np.array(
-                [
-                    120 if (epidemic_failure or i >= n_facilities // 3) else 900
-                    for i in range(n_facilities)
-                ],
-                dtype=np.int64,
+        )
+        for arm, outcome in outcomes.items():
+            _simulate_arm_medicine(
+                arm,
+                med,
+                demand_mat,
+                facilities,
+                lanes,
+                rng,
+                today,
+                days,
+                epidemic_failure,
+                solver,
+                outcome,
             )
-            expiry_days = np.array(
-                [
-                    20 if (not epidemic_failure and i < n_facilities // 3) else 120
-                    for i in range(n_facilities)
-                ]
-            )
-            pipeline: list[list[tuple[int, int]]] = [[] for _ in range(n_facilities)]
-
-            for day in range(14, days):
-                # Receive arrived orders
-                for i in range(n_facilities):
-                    arrived = [q for arr_d, q in pipeline[i] if arr_d == day]
-                    if arrived:
-                        stocks[i] += sum(arrived)
-                        pipeline[i] = [(d, q) for d, q in pipeline[i] if d > day]
-
-                # Weekly transfer & procurement decision
-                if day % 7 == 0:
-                    use_forecast = arm in ("forecast_only", "full_system")
-                    use_transfer = arm in ("transfer_only", "full_system")
-                    pct = 65 if use_forecast else 50
-                    est_rates = [
-                        float(np.percentile(demand_mat[i, day - 14 : day], pct))
-                        for i in range(n_facilities)
-                    ]
-                    z_mult = 2.33 if use_forecast else 1.0
-                    ss_vals = [
-                        int(
-                            np.ceil(
-                                z_mult
-                                * max(1.0, float(np.std(demand_mat[i, day - 14 : day])))
-                                * 2.6
-                            )
-                        )
-                        for i in range(n_facilities)
-                    ]
-
-                    inbound_map = {i: 0 for i in range(n_facilities)}
-                    if use_transfer:
-                        states = tuple(
-                            FacilityMedicineState(
-                                facilities[i],
-                                StockPosition(
-                                    facilities[i].id, med.id, 1, int(stocks[i]), 0, 0, 0, None
-                                ),
-                                (
-                                    InventoryBatch(
-                                        uuid4(),
-                                        facilities[i].id,
-                                        med.id,
-                                        f"B-{i}",
-                                        int(stocks[i]),
-                                        0,
-                                        today + timedelta(days=int(expiry_days[i])),
-                                    ),
-                                ),
-                                est_rates[i],
-                                ss_vals[i],
-                                0.95,
-                            )
-                            for i in range(n_facilities)
-                        )
-                        res = solve_stage1_medicine(med, states, lanes, (), today, solver)
-                        fac_idx_by_id = {f.id: idx for idx, f in enumerate(facilities)}
-                        for tr in res.transfers:
-                            u = fac_idx_by_id[tr.from_facility_id]
-                            v = fac_idx_by_id[tr.to_facility_id]
-                            if stocks[u] >= tr.quantity_base:
-                                stocks[u] -= tr.quantity_base
-                                pipeline[v].append((day + 1, tr.quantity_base))
-                                inbound_map[v] += tr.quantity_base
-                                outcomes[arm].transfer_units += tr.quantity_base
-
-                    # Reorder / transfer-before-buy procurement
-                    for i in range(n_facilities):
-                        target = est_rates[i] * 14.0 + ss_vals[i]
-                        in_pipe = sum(q for _, q in pipeline[i])
-                        offset = inbound_map[i] if arm == "full_system" else 0
-                        gap = target - (stocks[i] + in_pipe + offset)
-                        if gap > 0:
-                            order_qty = int(np.ceil(gap / 50.0) * 50)
-                            lt_sample = float(rng.lognormal(mean=np.log(6.0), sigma=0.25))
-                            lt = max(2, round(lt_sample))
-                            pipeline[i].append((day + lt, order_qty))
-                            outcomes[arm].procurement_units += order_qty
-
-                # Daily FEFO dispensing
-                for i in range(n_facilities):
-                    outcomes[arm].total_demand_days += 1
-                    need = int(demand_mat[i, day])
-                    if stocks[i] < need:
-                        outcomes[arm].stockout_days += 1
-                    stocks[i] = max(0, stocks[i] - need)
-                    if day == 14 + int(expiry_days[i]) and stocks[i] > 0:
-                        expired = min(int(stocks[i]), 300)
-                        outcomes[arm].expired_units += expired
-                        stocks[i] -= expired
 
     return outcomes
 
