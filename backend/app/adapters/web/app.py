@@ -589,11 +589,10 @@ def create_app(
     ) -> dict[str, Any]:
         return svc.verify_audit_integrity(actor)
 
-    @app.post("/api/cron/nightly")
-    def nightly_cron(
-        repo: Annotated[SqlAlchemySupplyRepository, Depends(get_repo)],
-        svc: Annotated[SupplyService, Depends(get_supply_service)],
-        authorization: Annotated[str | None, Header()] = None,
+    def _run_nightly_cron(
+        repo: SqlAlchemySupplyRepository,
+        svc: SupplyService,
+        authorization: str | None,
     ) -> dict[str, Any]:
         expected = f"Bearer {cfg.cron_secret}"
         if not authorization or not hmac.compare_digest(authorization, expected):
@@ -609,5 +608,21 @@ def create_app(
         )
         res = svc.recompute_intelligence(system_actor, force_full=False)
         return {"cron": "nightly", **res}
+
+    @app.get("/api/cron/nightly")
+    def nightly_cron_get(
+        repo: Annotated[SqlAlchemySupplyRepository, Depends(get_repo)],
+        svc: Annotated[SupplyService, Depends(get_supply_service)],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        return _run_nightly_cron(repo, svc, authorization)
+
+    @app.post("/api/cron/nightly")
+    def nightly_cron_post(
+        repo: Annotated[SqlAlchemySupplyRepository, Depends(get_repo)],
+        svc: Annotated[SupplyService, Depends(get_supply_service)],
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        return _run_nightly_cron(repo, svc, authorization)
 
     return app

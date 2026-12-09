@@ -53,7 +53,7 @@ This project is architected for **Vercel** ([vercel.json](file:///home/brics/Doc
    ```bash
    cd backend && alembic upgrade head && python scripts/seed.py --fixture operational_multibatch
    ```
-4. Deploy with `vercel --prod`. `vercel.json` builds `frontend/` via Vite CDN, exposes `backend/main.py` at `/api/:path*` (`maxDuration: 300s`), and runs nightly recompute at `/api/cron/nightly` (`0 2 * * *` UTC).
+4. Deploy with `vercel --prod`. `vercel.json` builds `frontend/` via Vite CDN, exposes `backend/main.py` at `/api/:path*` (configured via Vercel Services; Hobby Fluid Compute defaults to 300s max duration), and runs nightly recompute via HTTP `GET` at `/api/cron/nightly` (`0 2 * * *` UTC).
 
 ## Verification & Measured Metrics
 
