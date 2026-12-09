@@ -47,6 +47,7 @@ frontend/build/
 frontend/playwright-report/
 frontend/test-results/
 .lhci/
+*.tsbuildinfo
 
 # Build, deploy, and OS artifacts
 dist/
