@@ -4,6 +4,7 @@ import contextvars
 import hmac
 import json
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Generator
 from typing import Annotated, Any
@@ -13,11 +14,13 @@ from fastapi import Cookie, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import Engine
+from sqlalchemy import Engine, func, select
+from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.adapters.config import Settings, get_settings
 from app.adapters.pdf.transfer_pdf import TransferGatePassData, render_transfer_gate_pass_pdf
+from app.adapters.postgres.models import UserModel
 from app.adapters.postgres.repository import SqlAlchemySupplyRepository
 from app.adapters.postgres.session import create_db_engine, get_session_factory
 from app.adapters.runtime import SystemClock
@@ -78,6 +81,33 @@ def create_app(
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-CSRF-Token"],
     )
 
+    def _classify_unhandled_error(exc: Exception) -> tuple[str, str]:
+        msg = str(exc).lower()
+        if db_engine.dialect.name == "sqlite" and os.environ.get("VERCEL"):
+            return (
+                "DATABASE_NOT_CONFIGURED",
+                "DATABASE_URL is not set on Vercel. Provision PostgreSQL, set DATABASE_URL, "
+                "and run alembic upgrade head + scripts/seed.py.",
+            )
+        if isinstance(exc, (ProgrammingError, SQLAlchemyError)) and (
+            "does not exist" in msg or "no such table" in msg or "undefinedtable" in msg
+        ):
+            return (
+                "DATABASE_SCHEMA_MISSING",
+                "Database schema is not initialized. Run 'alembic upgrade head' and "
+                "'python scripts/seed.py' against DIRECT_DATABASE_URL.",
+            )
+        if isinstance(exc, OperationalError):
+            return (
+                "DATABASE_CONNECTION_FAILED",
+                "Unable to connect to the database. "
+                "Verify DATABASE_URL, SSL mode, and reachability.",
+            )
+        return (
+            "INTERNAL_SERVER_ERROR",
+            f"Unexpected server error. Check logs with correlation_id={_CORRELATION_ID.get()}.",
+        )
+
     @app.middleware("http")
     async def security_and_logging_middleware(
         request: Request,
@@ -87,7 +117,24 @@ def create_app(
         token = _CORRELATION_ID.set(corr_id)
         t0 = time.perf_counter()
         try:
-            response = await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception as exc:
+                _LOGGER.exception("Unhandled server exception (correlation_id=%s)", corr_id)
+                code, detail = _classify_unhandled_error(exc)
+                response = JSONResponse(
+                    status_code=500,
+                    media_type="application/problem+json",
+                    content={
+                        "type": f"https://aushadhipulse.org/problems/{code.lower()}",
+                        "title": "Internal Server Error",
+                        "status": 500,
+                        "detail": detail,
+                        "code": code,
+                        "instance": str(request.url.path),
+                        "correlation_id": corr_id,
+                    },
+                )
         finally:
             dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             _LOGGER.info(
@@ -170,8 +217,30 @@ def create_app(
         return auth.authenticate_jwt(creds.credentials)
 
     @app.get("/api/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok", "service": "aushadhipulse"}
+    def health() -> dict[str, Any]:
+        db_status = "ready"
+        if db_engine.dialect.name == "sqlite" and os.environ.get("VERCEL"):
+            db_status = "sqlite_on_vercel"
+        else:
+            session = session_factory()
+            try:
+                user_count = session.scalar(select(func.count()).select_from(UserModel)) or 0
+                if user_count == 0:
+                    db_status = "empty_unseeded"
+            except SQLAlchemyError as exc:
+                msg = str(exc).lower()
+                if "does not exist" in msg or "no such table" in msg or "undefinedtable" in msg:
+                    db_status = "missing_schema"
+                else:
+                    db_status = "unreachable"
+            finally:
+                session.close()
+        return {
+            "status": "ok",
+            "service": "aushadhipulse",
+            "db_dialect": db_engine.dialect.name,
+            "db_status": db_status,
+        }
 
     @app.post("/api/v1/auth/login")
     def login(

@@ -14,6 +14,7 @@ from app.adapters.postgres.session import (
     create_db_engine,
     get_session_factory,
     init_sqlite_schema,
+    normalize_database_url,
 )
 from app.adapters.runtime import FixedClock
 from app.adapters.solvers.highs_solver import HighsMilpSolverAdapter
@@ -368,3 +369,38 @@ def test_openapi_schema_contract_and_smoke_fuzz(
     # Verify unused helper imports clean
     assert len(generate_single_use_approval_code()) == 8
     assert sign_checkpoint is not None
+
+
+@pytest.mark.contract
+def test_database_url_normalization_and_unmigrated_500_problem_json(tmp_path: Any) -> None:
+    """Verify postgres:// normalization and safe RFC 9457 500 output when schema is missing."""
+    assert normalize_database_url("postgres://localhost:5432/db") == (
+        "postgresql+psycopg://localhost:5432/db"
+    )
+    assert (
+        normalize_database_url("postgresql://localhost:5432/db?sslmode=require")
+        == "postgresql+psycopg://localhost:5432/db?sslmode=require"
+    )
+    assert normalize_database_url("sqlite:///./local.db") == "sqlite:///./local.db"
+
+    empty_db = create_db_engine(f"sqlite:///{tmp_path / 'empty.sqlite3'}")
+    app = create_app(
+        settings=Settings(
+            ENVIRONMENT="development",
+            DATABASE_URL=f"sqlite:///{tmp_path / 'empty.sqlite3'}",
+        ),
+        engine=empty_db,
+        clock=FixedClock(datetime(2026, 3, 15, 10, 0, tzinfo=UTC)),
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+    h_resp = client.get("/api/health")
+    assert h_resp.status_code == 200
+    assert h_resp.json()["db_status"] == "missing_schema"
+
+    login_resp = client.post(
+        "/api/v1/auth/login",
+        json={"username": "admin_1", "password": "DemoPass#2026"},
+    )
+    assert login_resp.status_code == 500
+    assert login_resp.headers["content-type"].startswith("application/problem+json")
+    assert login_resp.json()["code"] == "DATABASE_SCHEMA_MISSING"

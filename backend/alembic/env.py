@@ -9,6 +9,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.adapters.postgres.models import Base
+from app.adapters.postgres.session import normalize_database_url
 
 config = context.config
 if config.config_file_name is not None:
@@ -18,12 +19,13 @@ target_metadata = Base.metadata
 
 
 def _get_url() -> str:
-    return (
+    raw = (
         os.environ.get("DIRECT_DATABASE_URL")
         or os.environ.get("DATABASE_URL")
         or config.get_main_option("sqlalchemy.url")
         or "sqlite:///./aushadhipulse_dev.sqlite3"
     )
+    return normalize_database_url(raw)
 
 
 def run_migrations_offline() -> None:

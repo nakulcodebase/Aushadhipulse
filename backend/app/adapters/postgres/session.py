@@ -11,18 +11,31 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.adapters.postgres.models import Base
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Normalize postgres:// or postgresql:// URLs to SQLAlchemy psycopg v3 dialect."""
+    if database_url.startswith("postgres://"):
+        return "postgresql+psycopg://" + database_url[len("postgres://") :]
+    if database_url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + database_url[len("postgresql://") :]
+    return database_url
+
+
 def create_db_engine(database_url: str) -> Engine:
     """Create SQLAlchemy engine tuned for pooled PostgreSQL or test SQLite."""
-    is_sqlite = database_url.startswith("sqlite")
+    normalized_url = normalize_database_url(database_url)
+    is_sqlite = normalized_url.startswith("sqlite")
     kwargs: dict[str, object] = {"future": True}
     if is_sqlite:
         kwargs["connect_args"] = {"check_same_thread": False}
     else:
         kwargs["pool_pre_ping"] = True
-        kwargs["pool_size"] = 5
-        kwargs["max_overflow"] = 5
+        kwargs["pool_size"] = 2
+        kwargs["max_overflow"] = 3
+        if normalized_url.startswith("postgresql+psycopg://"):
+            # Disable server-side prepared statements for PgBouncer / Neon transaction pooling
+            kwargs["connect_args"] = {"prepare_threshold": None}
 
-    engine = create_engine(database_url, **kwargs)
+    engine = create_engine(normalized_url, **kwargs)
     if is_sqlite:
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragmas(dbapi_conn: object, _conn_record: object) -> None:
