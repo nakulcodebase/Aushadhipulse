@@ -1,0 +1,67 @@
+/* W3C WCAG 2.2 AA verified tokens (ratios verified via backend/scripts/contrast.py) */
+:root,
+[data-theme="light"] {
+  --bg-page: #ffffff;
+  --bg-surface: #f8fafc;
+  --bg-muted: #f1f5f9;
+  --border-subtle: #cbd5e1;
+  --border-strong: #475569;
+
+  --text-primary: #0f172a;   /* 17.85:1 on #FFFFFF */
+  --text-secondary: #475569; /* 7.58:1 on #FFFFFF */
+
+  --btn-primary-fg: #ffffff;
+  --btn-primary-bg: #1d4ed8; /* 6.70:1 */
+  --focus-ring: #1d4ed8;     /* 6.70:1 on #FFFFFF */
+
+  --crit-fg: #991b1b;
+  --crit-bg: #fef2f2;        /* 7.60:1 */
+  --warn-fg: #92400e;
+  --warn-bg: #fffbeb;        /* 6.84:1 */
+  --ok-fg: #065f46;
+  --ok-bg: #ecfdf5;          /* 7.29:1 */
+}
+
+[data-theme="dark"] {
+  --bg-page: #0b1120;
+  --bg-surface: #111827;
+  --bg-muted: #1e293b;
+  --border-subtle: #334155;
+  --border-strong: #94a3b8;
+
+  --text-primary: #f8fafc;   /* 18.00:1 on #0B1120 */
+  --text-secondary: #cbd5e1; /* 12.68:1 on #0B1120 */
+
+  --btn-primary-fg: #0b1120;
+  --btn-primary-bg: #60a5fa; /* 7.41:1 */
+  --focus-ring: #60a5fa;     /* 7.41:1 on #0B1120 */
+
+  --crit-fg: #fca5a5;
+  --crit-bg: #450a0a;        /* 8.51:1 */
+  --warn-fg: #fcd34d;
+  --warn-bg: #451a03;        /* 10.39:1 */
+  --ok-fg: #6ee7b7;
+  --ok-bg: #064e3b;          /* 6.38:1 */
+}
+
+@media (forced-colors: active) {
+  :root {
+    --bg-page: Canvas;
+    --bg-surface: Canvas;
+    --text-primary: CanvasText;
+    --text-secondary: CanvasText;
+    --focus-ring: Highlight;
+    --border-subtle: ButtonBorder;
+    --border-strong: ButtonBorder;
+    --btn-primary-fg: ButtonText;
+    --btn-primary-bg: ButtonFace;
+  }
+
+  .risk-badge,
+  .card,
+  button,
+  input,
+  select {
+    border: 2px solid ButtonText !important;
+  }
+}
