@@ -353,8 +353,7 @@ def test_openapi_schema_contract_and_smoke_fuzz(
 ) -> None:
     """Validate OpenAPI schema via Schemathesis ASGI loader and ensure zero 500 errors."""
     client, _, _, _ = api_env
-    schemathesis.experimental.OPEN_API_3_1.enable()
-    schema = schemathesis.from_asgi("/openapi.json", app=client.app)
+    schema = schemathesis.openapi.from_asgi("/openapi.json", app=client.app)
     assert "/api/health" in schema.raw_schema["paths"]
     assert "/api/v1/transfers/{transfer_id}/approve" in schema.raw_schema["paths"]
     # Verify unauthenticated fuzz requests return 401/403/422 RFC 9457 or 200 (never 500)

@@ -21,7 +21,7 @@ typecheck:
 
 sec-scan:
 	$(VENV_BIN)/bandit -r backend/app -ll -q
-	$(VENV_BIN)/pip-audit --local || true
+	$(VENV_BIN)/pip-audit --local
 	cd frontend && npm audit --audit-level=high
 	mkdir -p dist && $(VENV_BIN)/cyclonedx-py environment -o dist/sbom-backend.json
 
