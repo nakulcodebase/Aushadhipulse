@@ -1,0 +1,111 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aushadhipulse-backend"
+version = "0.1.0"
+description = "AushadhiPulse medicine supply intelligence backend"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "pydantic-settings>=2.6.0,<3.0.0",
+    "sqlalchemy>=2.0.35,<3.0.0",
+    "alembic>=1.14.0,<2.0.0",
+    "psycopg[binary]>=3.2.0,<4.0.0",
+    "numpy>=2.1.0,<3.0.0",
+    "scipy>=1.14.0,<2.0.0",
+    "lightgbm>=4.5.0,<5.0.0",
+    "argon2-cffi>=23.1.0,<24.0.0",
+    "pyjwt>=2.9.0,<3.0.0",
+    "cryptography>=43.0.0,<45.0.0",
+    "fpdf2>=2.8.1,<3.0.0",
+    "python-multipart>=0.0.12,<1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<9.0.0",
+    "pytest-cov>=6.0.0,<7.0.0",
+    "pytest-asyncio>=0.24.0,<1.0.0",
+    "hypothesis>=6.115.0,<7.0.0",
+    "httpx>=0.27.0,<1.0.0",
+    "schemathesis>=3.38.0,<4.0.0",
+    "ruff>=0.7.0,<1.0.0",
+    "mypy>=1.13.0,<2.0.0",
+    "import-linter>=2.1,<3.0",
+    "bandit>=1.7.10,<2.0.0",
+    "pip-audit>=2.7.3,<3.0.0",
+    "cyclonedx-bom>=4.6.0,<6.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["app", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S", "SIM", "RUF"]
+ignore = ["S101"]  # allow assert in tests via per-file or domain invariants
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106"]
+"scripts/**/*.py" = ["S101", "S311"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["scipy.*", "lightgbm.*", "fpdf.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-q --strict-markers"
+markers = [
+    "unit: fast isolated domain tests",
+    "property: hypothesis property tests",
+    "contract: API contract and BOLA tests",
+    "integration: database and golden fixture integration tests",
+]
+
+[tool.coverage.run]
+source = ["app/domain"]
+branch = true
+
+[tool.importlinter]
+root_packages = ["app"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Hexagonal Architecture Layering"
+type = "layers"
+layers = [
+    "app.adapters",
+    "app.application",
+    "app.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "Domain Pure Core Independence"
+type = "forbidden"
+source_modules = ["app.domain"]
+forbidden_modules = [
+    "fastapi",
+    "sqlalchemy",
+    "alembic",
+    "psycopg",
+    "httpx",
+    "fpdf",
+]

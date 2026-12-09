@@ -1,0 +1,65 @@
+# Secrets and environment files (NEVER commit .env; only .env.example is tracked)
+.env
+.env.*
+!.env.example
+
+# Keys, certificates, and credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+*.der
+
+# Databases and local data dumps
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+*.sql.gz
+*.dump
+
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+coverage/
+coverage.xml
+htmlcov/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/build/
+frontend/playwright-report/
+frontend/test-results/
+.lhci/
+
+# Build, deploy, and OS artifacts
+dist/
+build/
+.vercel/
+.DS_Store
+Thumbs.db
+*.log
+logs/
+
+# IDE folders
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
