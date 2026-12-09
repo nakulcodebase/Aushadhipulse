@@ -72,6 +72,7 @@ class Medicine:
     min_shelf_life_days: int
     unit_cost: float
     moq_base_units: int
+    max_transfer_units_per_dispatch: int | None = None
 
     @property
     def horizon_days(self) -> int:

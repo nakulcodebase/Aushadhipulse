@@ -1,0 +1,148 @@
+{
+  "fixture_id": "problem_statement_xyz",
+  "name": "Fixture A: Literal Problem-Statement Mode (X: 5/100/20, Y: 80/10/15, Z: 20/15/120)",
+  "reference_date": "2026-12-09",
+  "facilities": [
+    {
+      "id": "10000000-0000-0000-0000-000000000001",
+      "code": "FAC-A",
+      "name": "Facility A (PHC)",
+      "tier": "PHC",
+      "region": "DIST-1",
+      "has_cold_chain": true,
+      "is_cold_chain_verified": true,
+      "is_controlled_licensed": true,
+      "catchment_pop": 18000,
+      "procurement_budget_remaining": 100000.0,
+      "transport_budget_remaining": 20000.0
+    },
+    {
+      "id": "10000000-0000-0000-0000-000000000002",
+      "code": "FAC-B",
+      "name": "Facility B (CHC)",
+      "tier": "CHC",
+      "region": "DIST-1",
+      "has_cold_chain": true,
+      "is_cold_chain_verified": true,
+      "is_controlled_licensed": true,
+      "catchment_pop": 30000,
+      "procurement_budget_remaining": 100000.0,
+      "transport_budget_remaining": 20000.0
+    },
+    {
+      "id": "10000000-0000-0000-0000-000000000003",
+      "code": "FAC-C",
+      "name": "Facility C (SHC)",
+      "tier": "SHC",
+      "region": "DIST-1",
+      "has_cold_chain": true,
+      "is_cold_chain_verified": true,
+      "is_controlled_licensed": true,
+      "catchment_pop": 12000,
+      "procurement_budget_remaining": 100000.0,
+      "transport_budget_remaining": 20000.0
+    }
+  ],
+  "medicines": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "sku": "MED-X",
+      "name": "Medicine X",
+      "inn_group": "Essential-X",
+      "synonyms": ["X"],
+      "base_unit": "units",
+      "units_per_pack": 1,
+      "pack_label": "units",
+      "ven_class": "V",
+      "aware_class": "ACCESS",
+      "requires_cold_chain": false,
+      "is_controlled": false,
+      "min_shelf_life_days": 30,
+      "unit_cost": 1.0,
+      "moq_base_units": 10
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "sku": "MED-Y",
+      "name": "Medicine Y",
+      "inn_group": "Essential-Y",
+      "synonyms": ["Y"],
+      "base_unit": "units",
+      "units_per_pack": 1,
+      "pack_label": "units",
+      "ven_class": "V",
+      "aware_class": "ACCESS",
+      "requires_cold_chain": false,
+      "is_controlled": false,
+      "min_shelf_life_days": 30,
+      "unit_cost": 1.0,
+      "moq_base_units": 10
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000003",
+      "sku": "MED-Z",
+      "name": "Medicine Z",
+      "inn_group": "Essential-Z",
+      "synonyms": ["Z"],
+      "base_unit": "units",
+      "units_per_pack": 1,
+      "pack_label": "units",
+      "ven_class": "V",
+      "aware_class": "ACCESS",
+      "requires_cold_chain": false,
+      "is_controlled": false,
+      "min_shelf_life_days": 30,
+      "unit_cost": 1.0,
+      "moq_base_units": 10
+    }
+  ],
+  "lanes": [
+    {"id": "30000000-0000-0000-0000-000000000001", "from": "FAC-B", "to": "FAC-A", "distance_km": 18.0, "transit_days": 0, "fixed_cost": 1.0, "cost_per_unit": 0.01, "max_units": 500},
+    {"id": "30000000-0000-0000-0000-000000000002", "from": "FAC-C", "to": "FAC-A", "distance_km": 24.0, "transit_days": 0, "fixed_cost": 1.0, "cost_per_unit": 0.01, "max_units": 500},
+    {"id": "30000000-0000-0000-0000-000000000003", "from": "FAC-A", "to": "FAC-B", "distance_km": 18.0, "transit_days": 0, "fixed_cost": 1.0, "cost_per_unit": 0.01, "max_units": 500},
+    {"id": "30000000-0000-0000-0000-000000000004", "from": "FAC-A", "to": "FAC-C", "distance_km": 24.0, "transit_days": 0, "fixed_cost": 1.0, "cost_per_unit": 0.01, "max_units": 500},
+    {"id": "30000000-0000-0000-0000-000000000005", "from": "FAC-C", "to": "FAC-B", "distance_km": 30.0, "transit_days": 0, "fixed_cost": 1.0, "cost_per_unit": 0.01, "max_units": 500}
+  ],
+  "relay_corridors": [],
+  "positions": [
+    {
+      "facility": "FAC-A", "medicine": "MED-X", "daily_demand": 1.25, "lead_time_days": 7.0, "safety_stock": 5, "confidence": 0.95,
+      "batches": [{"id": "40000000-0000-0000-0000-000000000001", "batch_number": "A-X-STD", "qty": 5, "expiry_days": 180}]
+    },
+    {
+      "facility": "FAC-B", "medicine": "MED-X", "daily_demand": 1.25, "lead_time_days": 7.0, "safety_stock": 5, "confidence": 0.95,
+      "batches": [
+        {"id": "40000000-0000-0000-0000-000000000002", "batch_number": "B-X-EXP", "qty": 60, "expiry_days": 14},
+        {"id": "40000000-0000-0000-0000-000000000003", "batch_number": "B-X-STD", "qty": 40, "expiry_days": 180}
+      ]
+    },
+    {
+      "facility": "FAC-C", "medicine": "MED-X", "daily_demand": 1.25, "lead_time_days": 7.0, "safety_stock": 5, "confidence": 0.95,
+      "batches": [{"id": "40000000-0000-0000-0000-000000000004", "batch_number": "C-X-STD", "qty": 20, "expiry_days": 180}]
+    },
+    {
+      "facility": "FAC-A", "medicine": "MED-Y", "daily_demand": 4.0, "lead_time_days": 5.0, "safety_stock": 10, "confidence": 0.95,
+      "batches": [{"id": "40000000-0000-0000-0000-000000000005", "batch_number": "A-Y-STD", "qty": 80, "expiry_days": 180}]
+    },
+    {
+      "facility": "FAC-B", "medicine": "MED-Y", "daily_demand": 4.0, "lead_time_days": 5.0, "safety_stock": 10, "confidence": 0.95,
+      "batches": [{"id": "40000000-0000-0000-0000-000000000006", "batch_number": "B-Y-STD", "qty": 10, "expiry_days": 180}]
+    },
+    {
+      "facility": "FAC-C", "medicine": "MED-Y", "daily_demand": 4.0, "lead_time_days": 5.0, "safety_stock": 10, "confidence": 0.95,
+      "batches": [{"id": "40000000-0000-0000-0000-000000000007", "batch_number": "C-Y-STD", "qty": 15, "expiry_days": 180}]
+    },
+    {
+      "facility": "FAC-A", "medicine": "MED-Z", "daily_demand": 5.0, "lead_time_days": 6.0, "safety_stock": 15, "confidence": 0.95,
+      "batches": [{"id": "40000000-0000-0000-0000-000000000008", "batch_number": "A-Z-STD", "qty": 20, "expiry_days": 180}]
+    },
+    {
+      "facility": "FAC-B", "medicine": "MED-Z", "daily_demand": 5.0, "lead_time_days": 6.0, "safety_stock": 15, "confidence": 0.95,
+      "batches": [{"id": "40000000-0000-0000-0000-000000000009", "batch_number": "B-Z-STD", "qty": 15, "expiry_days": 180}]
+    },
+    {
+      "facility": "FAC-C", "medicine": "MED-Z", "daily_demand": 5.0, "lead_time_days": 6.0, "safety_stock": 15, "confidence": 0.95,
+      "batches": [{"id": "40000000-0000-0000-0000-000000000010", "batch_number": "C-Z-STD", "qty": 120, "expiry_days": 180}]
+    }
+  ]
+}
