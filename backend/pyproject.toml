@@ -84,6 +84,13 @@ markers = [
 source = ["app/domain"]
 branch = true
 
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "\\.\\.\\.",
+    "if TYPE_CHECKING:",
+]
+
 [tool.importlinter]
 root_packages = ["app"]
 include_external_packages = true
