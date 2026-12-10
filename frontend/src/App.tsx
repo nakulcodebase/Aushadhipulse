@@ -1,8 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { api, ApiProblemError, authSession, tryRefreshSession, type AuthUser } from "./api/client";
+import { CapsuleSplash } from "./components/CapsuleSplash";
+import { DocsModal } from "./components/DocsModal";
 import { HelpSopModal } from "./components/HelpSopModal";
 import { Icon } from "./components/Icon";
 import { SessionTimeoutModal } from "./components/SessionTimeoutModal";
+import { SiteFooter } from "./components/SiteFooter";
 import { offlineQueue } from "./crypto/offlineQueue";
 import { TRANSLATIONS, type Lang } from "./i18n/translations";
 
@@ -66,6 +69,10 @@ const LoginScreen: React.FC<{
   onToggleLang: () => void;
   onToggleTheme: () => void;
   onHelp: () => void;
+  onDocs: () => void;
+  onReplayIntro: () => void;
+  splashOpen: boolean;
+  onSplashDone: () => void;
 }> = ({
   t,
   lang,
@@ -79,12 +86,17 @@ const LoginScreen: React.FC<{
   onSubmit,
   onToggleLang,
   onToggleTheme,
-  onHelp
+  onHelp,
+  onDocs,
+  onReplayIntro,
+  splashOpen,
+  onSplashDone
 }) => (
   <>
     <a href="#main-content" className="skip-link">
       {t.skipToContent}
     </a>
+    <CapsuleSplash open={splashOpen} onDone={onSplashDone} />
 
     <div className="login-controls">
       <button
@@ -99,140 +111,171 @@ const LoginScreen: React.FC<{
         <Icon name={theme === "light" ? "moon" : "sun"} size={16} />
         {theme === "light" ? t.themeDark : t.themeLight}
       </button>
+      <button type="button" onClick={onDocs}>
+        <Icon name="book" size={16} />
+        Docs
+      </button>
       <button type="button" onClick={onHelp} aria-label={t.helpSop}>
         <Icon name="help" size={16} />
         {t.helpSop}
       </button>
     </div>
 
-    <div className="login-page">
-      <section className="login-brand" aria-label="About AushadhiPulse">
-        <div className="brand">
-          <span className="brand-logo" aria-hidden="true">
-            <Icon name="activity" size={21} strokeWidth={2.2} />
-          </span>
-          <span>
-            <span className="brand-name">AushadhiPulse</span>
-            <span className="brand-tagline">Medicine supply intelligence</span>
-          </span>
-        </div>
-
-        <div className="login-hero">
-          <h1>
-            Medicine supply,
-            <br />
-            ahead of the shortage.
-          </h1>
-          <p>
-            Forecast stockouts, rescue expiring batches and move stock between facilities —
-            with every recommendation explained, approved by a human and written to an
-            immutable audit trail.
-          </p>
-        </div>
-
-        <div className="login-points">
-          <div className="login-point">
-            <span className="login-point-icon" aria-hidden="true">
-              <Icon name="shield" size={16} />
+    <div className="login-shell-wrap">
+      <div className="login-page">
+        <section className="login-brand" aria-label="About AushadhiPulse">
+          <div className="brand">
+            <span className="brand-logo" aria-hidden="true">
+              <Icon name="activity" size={21} strokeWidth={2.2} />
             </span>
-            <div>
-              <strong>Human-in-the-loop governance</strong>
-              <span>Step-up approval, segregation of duties and break-glass oversight.</span>
+            <span>
+              <span className="brand-name">AushadhiPulse</span>
+              <span className="brand-tagline">An Intelligent Supply System</span>
+            </span>
+          </div>
+
+          <div className="login-hero">
+            <h1>
+              Medicine supply,
+              <br />
+              ahead of the shortage.
+            </h1>
+            <p>
+              An intelligent medicine supply system that forecasts stockouts, rescues expiring
+              batches and optimizes facility transfers — with every recommendation explained,
+              approved by a human and recorded in an immutable audit trail.
+            </p>
+          </div>
+
+          <div className="login-points">
+            <div className="login-point">
+              <span className="login-point-icon" aria-hidden="true">
+                <Icon name="shield" size={16} />
+              </span>
+              <div>
+                <strong>Human-in-the-loop governance</strong>
+                <span>Step-up approval, segregation of duties and break-glass oversight.</span>
+              </div>
+            </div>
+            <div className="login-point">
+              <span className="login-point-icon" aria-hidden="true">
+                <Icon name="lock" size={16} />
+              </span>
+              <div>
+                <strong>Zero patient PHI / PII</strong>
+                <span>Simulated demonstration data only, protected by AES-256-GCM offline queues.</span>
+              </div>
+            </div>
+            <div className="login-point">
+              <span className="login-point-icon" aria-hidden="true">
+                <Icon name="database" size={16} />
+              </span>
+              <div>
+                <strong>Grounded, auditable decisions</strong>
+                <span>Every proposal carries its numbers, evidence and verification trail.</span>
+              </div>
             </div>
           </div>
-          <div className="login-point">
-            <span className="login-point-icon" aria-hidden="true">
-              <Icon name="lock" size={16} />
-            </span>
-            <div>
-              <strong>Zero patient PHI / PII</strong>
-              <span>Simulated demonstration data only, protected by AES-256-GCM offline queues.</span>
-            </div>
-          </div>
-          <div className="login-point">
-            <span className="login-point-icon" aria-hidden="true">
-              <Icon name="database" size={16} />
-            </span>
-            <div>
-              <strong>Grounded, auditable decisions</strong>
-              <span>Every proposal carries its numbers, evidence and verification trail.</span>
-            </div>
-          </div>
-        </div>
 
-        <p className="login-brand-foot">
-          AushadhiPulse demo environment · Synthetic facilities and stock only
-        </p>
-      </section>
-
-      <main id="main-content" className="login-form-wrap" tabIndex={-1}>
-        <div className="login-card">
-          <h1>Sign in</h1>
-          <p className="login-sub">
-            Choose a demo role to explore the district supply workflow. No real patient data
-            is used.
-          </p>
-
-          <div className="demo-roles" role="group" aria-label="Demo accounts">
-            {DEMO_ACCOUNTS.map((account) => (
-              <button
-                key={account.username}
-                type="button"
-                className="demo-role"
-                aria-pressed={username === account.username}
-                onClick={() => onUsername(account.username)}
-              >
-                <span className="role-name">{account.title}</span>
-                <span className="role-desc">
-                  {account.username} · {account.desc}
-                </span>
+          <div className="login-brand-meta">
+            <p className="login-brand-foot">
+              Made by <strong>Nakul</strong> · AushadhiPulse — An Intelligent Supply System ·
+              Synthetic data only
+            </p>
+            <div className="login-brand-links">
+              <button type="button" className="brand-chip-link" onClick={onDocs}>
+                <Icon name="book" size={14} />
+                Architecture &amp; Docs
               </button>
-            ))}
+              <a
+                href="https://github.com/nakulcodebase/AushadhiPulse"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="brand-chip-link"
+              >
+                <Icon name="github" size={14} />
+                GitHub Repo
+                <Icon name="external-link" size={12} />
+              </a>
+            </div>
           </div>
+        </section>
 
-          <form onSubmit={onSubmit} className="login-form" noValidate>
-            <div className="field">
-              <label htmlFor="login-user">Username</label>
-              <input
-                id="login-user"
-                name="username"
-                autoComplete="username"
-                value={username}
-                onChange={(event) => onUsername(event.target.value)}
-                aria-invalid={loginError ? "true" : "false"}
-                aria-describedby={loginError ? "login-err" : undefined}
-                required
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="login-pass">Password</label>
-              <input
-                id="login-pass"
-                name="password"
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                onChange={(event) => onPassword(event.target.value)}
-                aria-invalid={loginError ? "true" : "false"}
-                aria-describedby={loginError ? "login-err" : undefined}
-                required
-              />
-            </div>
-            {loginError && (
-              <p id="login-err" role="alert" className="alert-banner">
-                {loginError}
-              </p>
-            )}
-            <button type="submit" className="primary frontline-action" disabled={signingIn}>
-              {signingIn ? "Signing in…" : "Sign in"}
-            </button>
-          </form>
+        <main id="main-content" className="login-form-wrap" tabIndex={-1}>
+          <div className="login-card">
+            <h1>Sign in</h1>
+            <p className="login-sub">
+              Choose a demo role to explore the district supply workflow. No real patient data
+              is used.
+            </p>
 
-          <p className="login-hint">
-            Demo password: <code>DemoPass#2026</code> · Simulated data, safe to explore.
-          </p>
-        </div>
-      </main>
+            <div className="demo-roles" role="group" aria-label="Demo accounts">
+              {DEMO_ACCOUNTS.map((account) => (
+                <button
+                  key={account.username}
+                  type="button"
+                  className="demo-role"
+                  aria-pressed={username === account.username}
+                  onClick={() => onUsername(account.username)}
+                >
+                  <span className="role-name">{account.title}</span>
+                  <span className="role-desc">
+                    {account.username} · {account.desc}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={onSubmit} className="login-form" noValidate>
+              <div className="field">
+                <label htmlFor="login-user">Username</label>
+                <input
+                  id="login-user"
+                  name="username"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(event) => onUsername(event.target.value)}
+                  aria-invalid={loginError ? "true" : "false"}
+                  aria-describedby={loginError ? "login-err" : undefined}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="login-pass">Password</label>
+                <input
+                  id="login-pass"
+                  name="password"
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(event) => onPassword(event.target.value)}
+                  aria-invalid={loginError ? "true" : "false"}
+                  aria-describedby={loginError ? "login-err" : undefined}
+                  required
+                />
+              </div>
+              {loginError && (
+                <p id="login-err" role="alert" className="alert-banner">
+                  {loginError}
+                </p>
+              )}
+              <button type="submit" className="primary frontline-action" disabled={signingIn}>
+                {signingIn ? "Signing in…" : "Sign in"}
+              </button>
+            </form>
+
+            <p className="login-hint">
+              Demo password: <code>DemoPass#2026</code> · Simulated data, safe to explore.
+            </p>
+          </div>
+        </main>
+      </div>
+
+      <SiteFooter
+        onOpenDocs={onDocs}
+        onOpenHelp={onHelp}
+        onReplayIntro={onReplayIntro}
+      />
     </div>
   </>
 );
@@ -249,6 +292,8 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<TabId>("command");
   const [liveMessage, setLiveMessage] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
+  const [docsOpen, setDocsOpen] = useState(false);
+  const [splashOpen, setSplashOpen] = useState(true);
   const [sessionWarnOpen, setSessionWarnOpen] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(120);
 
@@ -312,6 +357,7 @@ export const App: React.FC = () => {
 
   const toggleLang = () => setLang((prev) => (prev === "en" ? "hi" : "en"));
   const toggleTheme = () => setTheme((prev) => (prev === "light" ? "dark" : "light"));
+  const dismissSplash = useCallback(() => setSplashOpen(false), []);
 
   if (!user) {
     return (
@@ -330,7 +376,12 @@ export const App: React.FC = () => {
           onToggleLang={toggleLang}
           onToggleTheme={toggleTheme}
           onHelp={() => setHelpOpen(true)}
+          onDocs={() => setDocsOpen(true)}
+          onReplayIntro={() => setSplashOpen(true)}
+          splashOpen={splashOpen}
+          onSplashDone={dismissSplash}
         />
+        <DocsModal open={docsOpen} onClose={() => setDocsOpen(false)} />
         <HelpSopModal open={helpOpen} onClose={() => setHelpOpen(false)} />
       </>
     );
@@ -350,7 +401,7 @@ export const App: React.FC = () => {
             </span>
             <span>
               <span className="brand-name">AushadhiPulse</span>
-              <span className="brand-tagline">Supply intelligence</span>
+              <span className="brand-tagline">An intelligent supply system</span>
             </span>
           </div>
 
@@ -511,6 +562,12 @@ export const App: React.FC = () => {
               )}
             </Suspense>
           </main>
+
+          <SiteFooter
+            compact
+            onOpenDocs={() => setDocsOpen(true)}
+            onOpenHelp={() => setHelpOpen(true)}
+          />
         </div>
       </div>
 
@@ -523,6 +580,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      <DocsModal open={docsOpen} onClose={() => setDocsOpen(false)} />
       <HelpSopModal open={helpOpen} onClose={() => setHelpOpen(false)} />
       <SessionTimeoutModal
         open={sessionWarnOpen}

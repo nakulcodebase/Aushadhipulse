@@ -2234,6 +2234,343 @@ tbody tr:hover {
   }
 }
 
+/* --------------------------------------------------------------------------
+   Opening Capsule Splash Loader
+-------------------------------------------------------------------------- */
+.capsule-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  color: #f8fafc;
+  background:
+    radial-gradient(640px 440px at 25% 25%, rgba(37, 99, 235, 0.42), transparent 65%),
+    radial-gradient(600px 420px at 75% 75%, rgba(13, 148, 136, 0.36), transparent 65%),
+    #070c16;
+}
+
+.capsule-stage {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 0.9rem;
+  max-width: 400px;
+  width: 100%;
+}
+
+.capsule-orbit {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 220px;
+  max-width: 100%;
+  height: 120px;
+}
+
+.capsule-glow {
+  position: absolute;
+  width: 110px;
+  height: 110px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(94, 234, 212, 0.42), rgba(59, 130, 246, 0.1) 60%, transparent 72%);
+  animation: capsuleGlow 1.3s ease-out forwards;
+}
+
+.capsule-svg {
+  position: relative;
+  z-index: 1;
+  max-width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.capsule-half-left {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: capsuleSplitLeft 1.25s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.capsule-half-right {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: capsuleSplitRight 1.25s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.capsule-pulse-line {
+  stroke-dasharray: 220;
+  stroke-dashoffset: 220;
+  animation: capsulePulseDraw 1.05s 0.2s ease-out forwards;
+}
+
+.capsule-core-pulse {
+  opacity: 0;
+  animation: capsuleFadeIn 0.35s 0.15s ease-out forwards;
+}
+
+.capsule-title {
+  font-size: clamp(1.65rem, 1.3rem + 1.2vw, 2.15rem);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: #f8fafc;
+}
+
+.capsule-subtitle {
+  margin: 0.15rem 0 0;
+  font-size: 0.95rem;
+  font-weight: 500;
+  color: #cbd5e1;
+}
+
+.capsule-progress {
+  width: min(240px, 80vw);
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: rgba(148, 163, 184, 0.25);
+  overflow: hidden;
+}
+
+.capsule-progress-bar {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #3b82f6, #2dd4bf);
+  animation: capsuleLoadBar 1.35s ease-out forwards;
+}
+
+.capsule-skip {
+  min-height: 36px;
+  padding: 0.4rem 0.95rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(203, 213, 225, 0.45);
+  background: #0f172a;
+  color: #f8fafc;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.capsule-skip:hover {
+  background: #1e293b;
+}
+
+@keyframes capsuleSplitLeft {
+  0% {
+    transform: translate(0, 0) rotate(0deg);
+  }
+  25% {
+    transform: translate(0, -3px) rotate(0deg);
+  }
+  100% {
+    transform: translate(-34px, -4px) rotate(-14deg);
+  }
+}
+
+@keyframes capsuleSplitRight {
+  0% {
+    transform: translate(0, 0) rotate(0deg);
+  }
+  25% {
+    transform: translate(0, -3px) rotate(0deg);
+  }
+  100% {
+    transform: translate(34px, 4px) rotate(14deg);
+  }
+}
+
+@keyframes capsuleGlow {
+  0% {
+    transform: scale(0.5);
+    opacity: 0.15;
+  }
+  100% {
+    transform: scale(1.25);
+    opacity: 1;
+  }
+}
+
+@keyframes capsuleFadeIn {
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes capsulePulseDraw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes capsuleLoadBar {
+  to {
+    width: 100%;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Landing Brand Footer Links & Shared Site Footer
+-------------------------------------------------------------------------- */
+.login-shell-wrap {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.login-shell-wrap .login-page {
+  min-height: auto;
+  flex: 1 0 auto;
+}
+
+.login-brand-meta {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.login-brand-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.brand-chip-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 34px;
+  padding: 0.35rem 0.75rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(203, 213, 225, 0.36);
+  background: rgba(15, 23, 42, 0.55);
+  color: #f8fafc;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.brand-chip-link:hover {
+  background: rgba(30, 41, 59, 0.85);
+}
+
+.site-footer {
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  padding: 1rem 1.5rem;
+}
+
+.site-footer.compact {
+  margin-top: auto;
+  padding: 0.9rem 1.5rem;
+}
+
+.site-footer-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem 1.25rem;
+}
+
+.footer-brand {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+}
+
+.footer-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 0.1rem;
+}
+
+.footer-title {
+  display: block;
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.footer-meta {
+  margin: 0.15rem 0 0;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.footer-author {
+  color: var(--brand);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.footer-link,
+.footer-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 36px;
+  padding: 0.35rem 0.7rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: none;
+}
+
+.footer-link:hover,
+.footer-link-btn:hover {
+  background: var(--bg-muted);
+}
+
+.docs-modal-panel {
+  max-width: 680px;
+}
+
+.docs-sections {
+  display: grid;
+  gap: 1rem;
+}
+
+.docs-block h3 {
+  margin: 0 0 0.45rem;
+  font-size: 0.96rem;
+}
+
+.docs-ext-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  padding-top: 0.25rem;
+}
+
+@media (max-width: 640px) {
+  .site-footer,
+  .site-footer.compact {
+    padding: 0.9rem 1rem;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
