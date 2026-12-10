@@ -2420,8 +2420,24 @@ tbody tr:hover {
 }
 
 .login-shell-wrap .login-page {
-  min-height: auto;
+  min-height: 100vh;
   flex: 1 0 auto;
+}
+
+.app-main .page {
+  min-height: 100vh;
+}
+
+.position-editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.85rem;
+  align-items: end;
+}
+
+.position-editor-submit {
+  display: flex;
+  justify-content: flex-start;
 }
 
 .login-brand-meta {

@@ -35,6 +35,7 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
   const [riskItems, setRiskItems] = useState<RiskSummaryItem[]>([]);
   const [selectedMed, setSelectedMed] = useState<string>("");
+  const [selectedFac, setSelectedFac] = useState<string>("");
   const [movementType, setMovementType] = useState<"DISPENSE" | "RECEIPT" | "ADJUSTMENT">(
     "DISPENSE"
   );
@@ -57,12 +58,13 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
     ]);
     setFacilities(facs);
     setMedicines(meds);
+    setSelectedFac((current) => current || user.facility_id || facs[0]?.id || "");
     setSelectedMed((current) => current || meds[0]?.id || "");
     setTransfers(trs);
     setQueueCount(qCnt);
     setRiskItems(dash?.items ?? []);
     setUnlocked(offlineQueue.isUnlocked());
-  }, [lang]);
+  }, [lang, user.facility_id]);
 
   useEffect(() => {
     void refreshData().catch(() => {
@@ -70,7 +72,7 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
     });
   }, [refreshData, announce]);
 
-  const targetFacilityId = user.facility_id ?? facilities[0]?.id ?? "";
+  const targetFacilityId = user.facility_id ?? selectedFac ?? facilities[0]?.id ?? "";
   const targetFacility = facilities.find((facility) => facility.id === targetFacilityId);
 
   const stockItem = useMemo(
@@ -261,6 +263,22 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
           </div>
 
           <form onSubmit={handleRecordStock} className="form-grid">
+            {!user.facility_id && facilities.length > 0 && (
+              <div className="field span-2">
+                <label htmlFor="fl-fac">Facility</label>
+                <select
+                  id="fl-fac"
+                  value={targetFacilityId}
+                  onChange={(event) => setSelectedFac(event.target.value)}
+                >
+                  {facilities.map((fac) => (
+                    <option key={fac.id} value={fac.id}>
+                      {fac.code} — {fac.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="field span-2">
               <label htmlFor="fl-med">Medicine</label>
               <select

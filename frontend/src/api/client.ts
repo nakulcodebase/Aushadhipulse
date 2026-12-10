@@ -239,6 +239,25 @@ export const api = {
       body: JSON.stringify({ force_full: false })
     });
   },
+  updatePosition(payload: {
+    facility_id: string;
+    medicine_id: string;
+    on_hand_base: number;
+    daily_demand: number;
+    safety_stock: number;
+    reference_id?: string;
+  }): Promise<{
+    facility_code: string;
+    medicine_sku: string;
+    on_hand_base: number;
+    daily_demand: number;
+    safety_stock: number;
+  }> {
+    return request("/api/v1/positions/update", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  },
   postLedgerEvent(
     payload: {
       facility_id: string;

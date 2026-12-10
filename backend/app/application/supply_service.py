@@ -500,11 +500,10 @@ class SupplyService:
             )
         return len(proc_recs)
 
-    def recompute_intelligence(
-        self, actor: ActorContext, force_full: bool = False
+    def _execute_recompute(
+        self, actor: ActorContext, *, force_full: bool = False
     ) -> dict[str, Any]:
-        """Run FEFO + Two-Stage MILP + Transfer-Before-Buy Knapsack and refresh read models."""
-        authorize(actor, Action.RUN_RECOMPUTE, ResourceContext(region=actor.region))
+        """Run FEFO + Two-Stage MILP + Transfer-Before-Buy Knapsack and persist read models."""
         now = self._clock.now()
         fixture_id = self._repo.get_active_fixture_id()
         facilities = self._repo.list_facilities()
@@ -549,6 +548,107 @@ class SupplyService:
             "summary_rows": len(summary_rows),
             "transfers_created": created_transfers,
             "procurement_created": created_procurement,
+        }
+
+    def recompute_intelligence(
+        self, actor: ActorContext, force_full: bool = False
+    ) -> dict[str, Any]:
+        """Run FEFO + Two-Stage MILP + Transfer-Before-Buy Knapsack and refresh read models."""
+        authorize(actor, Action.RUN_RECOMPUTE, ResourceContext(region=actor.region))
+        return self._execute_recompute(actor, force_full=force_full)
+
+    def update_facility_position(
+        self,
+        actor: ActorContext,
+        *,
+        facility_id: UUID,
+        medicine_id: UUID,
+        on_hand_base: int,
+        daily_demand: float,
+        safety_stock: int,
+        reference_id: str = "MANUAL_POSITION_UPDATE",
+    ) -> dict[str, Any]:
+        """Update facility stock on-hand via ledger adjustment and set demand/safety targets."""
+        fac = self._repo.get_facility(facility_id)
+        if fac is None:
+            raise NotFoundError("FACILITY_NOT_FOUND", "Facility not found.")
+        authorize(
+            actor,
+            Action.UPDATE_FACILITY_POSITION,
+            ResourceContext(region=fac.region, facility_id=fac.id),
+        )
+        med = self._repo.get_medicine(medicine_id)
+        if med is None:
+            raise NotFoundError("MEDICINE_NOT_FOUND", "Medicine not found.")
+
+        now = self._clock.now()
+        existing = self._repo.get_stock_position(facility_id, medicine_id)
+        pos = existing or StockPosition(
+            facility_id=facility_id,
+            medicine_id=medicine_id,
+            stock_version=1,
+            on_hand_base=0,
+            reserved_base=0,
+            in_transit_base=0,
+            quarantined_base=0,
+            last_count_at=now,
+        )
+        prev_on_hand = pos.on_hand_base
+        prev_demand, prev_safety, prev_conf, _ = self._repo.get_position_meta(
+            facility_id, medicine_id
+        )
+        batches = self._repo.list_batches(facility_id, medicine_id)
+        delta = on_hand_base - prev_on_hand
+
+        if delta != 0:
+            ev = LedgerEvent(
+                id=uuid4(),
+                facility_id=facility_id,
+                medicine_id=medicine_id,
+                batch_id=batches[0].id if batches else None,
+                movement_type=MovementType.ADJUSTMENT,
+                quantity_delta_base=delta,
+                reference_id=reference_id[:120],
+                idempotency_key=f"pos-update:{uuid4()}",
+                client_occurred_at=now,
+                server_recorded_at=now,
+            )
+            pos, batches, recorded_ev = apply_ledger_event(pos, batches, ev)
+            self._repo.append_ledger_event(recorded_ev)
+            for b in batches:
+                self._repo.save_batch(b)
+
+        self._repo.save_stock_position(
+            pos, float(daily_demand), int(safety_stock), prev_conf, is_dirty=True
+        )
+        self._audit(
+            actor,
+            "UPDATE_FACILITY_POSITION",
+            "STOCK_POSITION",
+            medicine_id,
+            {
+                "facility_id": str(facility_id),
+                "facility_code": fac.code,
+                "medicine_sku": med.sku,
+                "prev_on_hand": prev_on_hand,
+                "new_on_hand": pos.on_hand_base,
+                "prev_daily_demand": prev_demand,
+                "new_daily_demand": float(daily_demand),
+                "prev_safety_stock": prev_safety,
+                "new_safety_stock": int(safety_stock),
+            },
+            now,
+        )
+        recompute_out = self._execute_recompute(actor, force_full=True)
+        return {
+            "facility_id": str(facility_id),
+            "facility_code": fac.code,
+            "medicine_id": str(medicine_id),
+            "medicine_sku": med.sku,
+            "on_hand_base": pos.on_hand_base,
+            "daily_demand": float(daily_demand),
+            "safety_stock": int(safety_stock),
+            **recompute_out,
         }
 
     def record_ledger_event(

@@ -72,6 +72,17 @@ class RecomputeRequest(BaseModel):
     force_full: bool = False
 
 
+class UpdatePositionRequest(BaseModel):
+    """Manual facility-medicine stock and requirement update payload."""
+
+    facility_id: UUID
+    medicine_id: UUID
+    on_hand_base: int = Field(ge=0, le=1_000_000)
+    daily_demand: float = Field(ge=0.1, le=100_000.0)
+    safety_stock: int = Field(ge=0, le=500_000)
+    reference_id: str = Field(default="MANUAL_POSITION_UPDATE", min_length=1, max_length=120)
+
+
 class FixtureSwitchResponse(BaseModel):
     """Response after switching active fixture."""
 

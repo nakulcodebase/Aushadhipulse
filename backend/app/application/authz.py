@@ -33,6 +33,7 @@ class Action(StrEnum):
     SWITCH_FIXTURE = "SWITCH_FIXTURE"
     DELEGATE_APPROVAL = "DELEGATE_APPROVAL"
     MANAGE_MASTER_DATA = "MANAGE_MASTER_DATA"
+    UPDATE_FACILITY_POSITION = "UPDATE_FACILITY_POSITION"
 
 
 @dataclass(frozen=True)
@@ -204,6 +205,14 @@ _POLICY_TABLE: dict[Action, _PolicyRule] = {
         scoped_checks=(),
         error_code="FORBIDDEN_ADMIN",
         error_detail="Only ADMIN may manage master data.",
+    ),
+    Action.UPDATE_FACILITY_POSITION: _PolicyRule(
+        unscoped_roles=frozenset({Role.REGIONAL_APPROVER, Role.ADMIN}),
+        scoped_checks=((frozenset({Role.FACILITY_MANAGER}), _matches_target_facility),),
+        error_code="FORBIDDEN_POSITION_UPDATE",
+        error_detail=(
+            "Only REGIONAL_APPROVER, ADMIN, or target FACILITY_MANAGER may update positions."
+        ),
     ),
 }
 

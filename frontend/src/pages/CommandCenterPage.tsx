@@ -39,6 +39,12 @@ export const CommandCenterPage: React.FC<Props> = ({ user, lang, t, announce }) 
   const [auditResult, setAuditResult] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [procQuery, setProcQuery] = useState("");
+  const [editFacId, setEditFacId] = useState<string>("");
+  const [editMedId, setEditMedId] = useState<string>("");
+  const [editOnHand, setEditOnHand] = useState<number>(0);
+  const [editDemand, setEditDemand] = useState<number>(1);
+  const [editSafety, setEditSafety] = useState<number>(15);
+  const [posNotice, setPosNotice] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     const [sum, trs, procs, facs, meds] = await Promise.all([
@@ -53,7 +59,9 @@ export const CommandCenterPage: React.FC<Props> = ({ user, lang, t, announce }) 
     setProcurement(procs);
     setFacilities(facs);
     setMedicines(meds);
-  }, [lang]);
+    setEditFacId((prev) => prev || user.facility_id || facs[0]?.id || "");
+    setEditMedId((prev) => prev || meds[0]?.id || "");
+  }, [lang, user.facility_id]);
 
   useEffect(() => {
     let active = true;
@@ -106,6 +114,46 @@ export const CommandCenterPage: React.FC<Props> = ({ user, lang, t, announce }) 
     const blob = await api.fetchTransferPdf(transferId);
     const url = URL.createObjectURL(blob);
     window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  useEffect(() => {
+    const matched = summary?.items.find(
+      (item) => item.facility_id === editFacId && item.medicine_id === editMedId
+    );
+    if (matched) {
+      setEditOnHand(matched.on_hand_base);
+      setEditDemand(Math.max(0.1, Number(matched.daily_demand_p50.toFixed(1))));
+      setEditSafety(Math.max(0, Math.round(matched.daily_demand_p50 * 7)));
+    }
+  }, [summary, editFacId, editMedId]);
+
+  const canEditPositions =
+    user.role === "REGIONAL_APPROVER" ||
+    user.role === "FACILITY_MANAGER" ||
+    user.role === "ADMIN";
+
+  const handleSavePosition = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!editFacId || !editMedId) return;
+    setBusy(true);
+    setPosNotice(null);
+    try {
+      const res = await api.updatePosition({
+        facility_id: editFacId,
+        medicine_id: editMedId,
+        on_hand_base: Math.max(0, Math.round(editOnHand)),
+        daily_demand: Math.max(0.1, Number(editDemand)),
+        safety_stock: Math.max(0, Math.round(editSafety))
+      });
+      await loadAll();
+      const msg = `Updated ${res.facility_code} · ${res.medicine_sku} (Stock ${res.on_hand_base}, Demand ${res.daily_demand}/day) and recomputed plan.`;
+      setPosNotice(msg);
+      announce(msg);
+    } catch (err) {
+      setPosNotice(err instanceof Error ? err.message : "Unable to update facility parameters.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const kpis = summary?.kpis;
@@ -183,6 +231,93 @@ export const CommandCenterPage: React.FC<Props> = ({ user, lang, t, announce }) 
           <Icon name={auditResult.includes("verified") ? "check" : "alert"} size={16} />
           {auditResult}
         </p>
+      )}
+
+      {canEditPositions && facilities.length > 0 && medicines.length > 0 && (
+        <details className="card solid disclosure">
+          <summary>
+            Adjust facility stock &amp; requirements (Manual A / B / C editor)
+          </summary>
+          <div className="disclosure-body">
+            <form onSubmit={handleSavePosition} className="position-editor-grid">
+              <div className="field">
+                <label htmlFor="pos-fac">Facility</label>
+                <select
+                  id="pos-fac"
+                  value={editFacId}
+                  disabled={Boolean(user.facility_id)}
+                  onChange={(event) => setEditFacId(event.target.value)}
+                >
+                  {facilities.map((fac) => (
+                    <option key={fac.id} value={fac.id}>
+                      {fac.code} — {fac.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="pos-med">Medicine</label>
+                <select
+                  id="pos-med"
+                  value={editMedId}
+                  onChange={(event) => setEditMedId(event.target.value)}
+                >
+                  {medicines.map((med) => (
+                    <option key={med.id} value={med.id}>
+                      {med.sku} — {med.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="pos-stock">On-hand stock (units)</label>
+                <input
+                  id="pos-stock"
+                  type="number"
+                  min={0}
+                  max={1000000}
+                  value={editOnHand}
+                  onChange={(event) => setEditOnHand(Number(event.target.value))}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="pos-demand">Daily requirement (units/day)</label>
+                <input
+                  id="pos-demand"
+                  type="number"
+                  step="0.5"
+                  min={0.1}
+                  max={100000}
+                  value={editDemand}
+                  onChange={(event) => setEditDemand(Number(event.target.value))}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="pos-safety">Safety stock (units)</label>
+                <input
+                  id="pos-safety"
+                  type="number"
+                  min={0}
+                  max={500000}
+                  value={editSafety}
+                  onChange={(event) => setEditSafety(Number(event.target.value))}
+                />
+              </div>
+              <div className="field position-editor-submit">
+                <button type="submit" className="primary" disabled={busy}>
+                  <Icon name="check" size={15} />
+                  {busy ? "Updating…" : "Save & Recompute Plan"}
+                </button>
+              </div>
+            </form>
+            {posNotice && (
+              <p role="status" className="alert-inline info" style={{ marginTop: "0.75rem" }}>
+                <Icon name="info" size={16} />
+                {posNotice}
+              </p>
+            )}
+          </div>
+        </details>
       )}
 
       {kpis && (

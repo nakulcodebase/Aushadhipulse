@@ -28,6 +28,7 @@ from app.adapters.web.schemas import (
     LedgerEventRequest,
     ReceiveTransferRequest,
     RecomputeRequest,
+    UpdatePositionRequest,
     WhatIfRequest,
 )
 from app.application.authz import Action, ResourceContext, authorize
@@ -176,6 +177,24 @@ def recompute(
 ) -> dict[str, Any]:
     """Recompute FEFO, MILP redistribution, procurement, and read models."""
     return svc.recompute_intelligence(actor, force_full=body.force_full)
+
+
+@router.post("/api/v1/positions/update")
+def update_position(
+    body: UpdatePositionRequest,
+    actor: Annotated[ActorContext, Depends(get_actor)],
+    svc: Annotated[SupplyService, Depends(get_supply_service)],
+) -> dict[str, Any]:
+    """Update facility stock on-hand, daily demand, and safety stock, then recompute."""
+    return svc.update_facility_position(
+        actor,
+        facility_id=body.facility_id,
+        medicine_id=body.medicine_id,
+        on_hand_base=body.on_hand_base,
+        daily_demand=body.daily_demand,
+        safety_stock=body.safety_stock,
+        reference_id=_sanitized_csv_text(body.reference_id),
+    )
 
 
 @router.post("/api/v1/ledger/events", status_code=201)

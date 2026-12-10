@@ -406,3 +406,52 @@ def test_database_url_normalization_and_unmigrated_500_problem_json(tmp_path: An
     assert login_resp.status_code == 500
     assert login_resp.headers["content-type"].startswith("application/problem+json")
     assert login_resp.json()["code"] == "DATABASE_SCHEMA_MISSING"
+
+
+@pytest.mark.contract
+def test_manual_position_update_rbac_and_recompute(
+    api_env: tuple[TestClient, Any, MutableClock, Settings],
+) -> None:
+    client, _, _, _ = api_env
+    approver_tok = _login(client, "approver_reg")["access_token"]
+    pharm_tok = _login(client, "pharmacist_a")["access_token"]
+    mgr_b_tok = _login(client, "manager_b")["access_token"]
+
+    facs = client.get(
+        "/api/v1/facilities", headers={"Authorization": f"Bearer {approver_tok}"}
+    ).json()
+    meds = client.get(
+        "/api/v1/medicines", headers={"Authorization": f"Bearer {approver_tok}"}
+    ).json()
+    fac_a = next(f for f in facs if f["code"] == "FAC-A")
+    med_x = next(m for m in meds if m["sku"] == "MED-X")
+
+    payload = {
+        "facility_id": fac_a["id"],
+        "medicine_id": med_x["id"],
+        "on_hand_base": 45,
+        "daily_demand": 12.0,
+        "safety_stock": 60,
+    }
+
+    # PHARMACIST and cross-facility MANAGER are forbidden
+    for denied_tok in (pharm_tok, mgr_b_tok):
+        denied = client.post(
+            "/api/v1/positions/update",
+            headers={"Authorization": f"Bearer {denied_tok}"},
+            json=payload,
+        )
+        assert denied.status_code == 403
+
+    ok = client.post(
+        "/api/v1/positions/update",
+        headers={"Authorization": f"Bearer {approver_tok}"},
+        json=payload,
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["facility_code"] == "FAC-A"
+    assert body["on_hand_base"] == 45
+    assert body["daily_demand"] == 12.0
+    assert body["safety_stock"] == 60
+    assert body["summary_rows"] > 0
