@@ -11,10 +11,19 @@ const WorkbenchPage = lazy(() => import("./pages/WorkbenchPage"));
 
 type TabId = "frontline" | "command" | "workbench";
 
+const DEMO_ACCOUNTS = [
+  "approver_reg",
+  "manager_b",
+  "pharmacist_b",
+  "pharmacist_a",
+  "auditor_1"
+] as const;
+
 export const App: React.FC = () => {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [username, setUsername] = useState("approver_reg");
   const [password, setPassword] = useState("");
+  const [signingIn, setSigningIn] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
   const [lang, setLang] = useState<Lang>("en");
@@ -54,6 +63,7 @@ export const App: React.FC = () => {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
+    setSigningIn(true);
     try {
       const loggedUser = await api.login(username, password);
       await offlineQueue.initializeOrUnlock(password).catch(() => {});
@@ -65,6 +75,8 @@ export const App: React.FC = () => {
       const msg =
         err instanceof ApiProblemError ? err.message : "Unable to sign in. Check credentials.";
       setLoginError(msg);
+    } finally {
+      setSigningIn(false);
     }
   };
 
@@ -75,11 +87,16 @@ export const App: React.FC = () => {
       </a>
 
       <header className="app-header">
-        <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-          <strong style={{ fontSize: "1.15rem" }}>{t.appTitle}</strong>
+        <div className="brand-mark">
+          <span className="brand-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3">
+              <path d="M3 12h4l3-7 4 14 3-7h4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </span>
+          <strong style={{ fontSize: "1.15rem", letterSpacing: "-0.01em" }}>{t.appTitle}</strong>
           {user && (
-            <span style={{ fontSize: "0.85rem", color: "var(--text-secondary)" }}>
-              {user.username} ({user.role})
+            <span className="user-pill">
+              {user.username} &middot; {user.role}
             </span>
           )}
         </div>
@@ -123,22 +140,33 @@ export const App: React.FC = () => {
 
       <main id="main-content" tabIndex={-1}>
         {!user ? (
-          <section
-            className="card"
-            style={{ maxWidth: 460, margin: "2rem auto" }}
-            aria-labelledby="login-heading"
-          >
-            <h1 id="login-heading" style={{ marginTop: 0 }}>
-              {t.appTitle} Sign In
-            </h1>
-            <p style={{ color: "var(--text-secondary)" }}>
-              Simulated demonstration environment (zero patient PHI/PII). Demo accounts:{" "}
-              <code>approver_reg</code>, <code>manager_b</code>, <code>pharmacist_b</code>,{" "}
-              <code>pharmacist_a</code>, <code>auditor_1</code>.
-            </p>
-            <form onSubmit={handleLogin} style={{ display: "grid", gap: "0.75rem" }} noValidate>
+          <section className="card login-shell" aria-labelledby="login-heading">
+            <div>
+              <h1 id="login-heading" style={{ margin: "0 0 0.35rem", fontSize: "1.55rem" }}>
+                {t.appTitle} Sign In
+              </h1>
+              <p style={{ color: "var(--text-secondary)", margin: 0, fontSize: "0.92rem" }}>
+                Simulated demonstration environment (zero patient PHI/PII). Select a demo role:
+              </p>
+            </div>
+            <div className="demo-chip-row" role="group" aria-label="Demo accounts">
+              {DEMO_ACCOUNTS.map((acct) => (
+                <button
+                  key={acct}
+                  type="button"
+                  className="demo-chip"
+                  aria-pressed={username === acct}
+                  onClick={() => setUsername(acct)}
+                >
+                  {acct}
+                </button>
+              ))}
+            </div>
+            <form onSubmit={handleLogin} style={{ display: "grid", gap: "0.85rem" }} noValidate>
               <div>
-                <label htmlFor="login-user">Username</label>
+                <label htmlFor="login-user" style={{ fontWeight: 600 }}>
+                  Username
+                </label>
                 <br />
                 <input
                   id="login-user"
@@ -149,11 +177,13 @@ export const App: React.FC = () => {
                   aria-invalid={loginError ? "true" : "false"}
                   aria-describedby={loginError ? "login-err" : undefined}
                   required
-                  style={{ width: "100%" }}
+                  style={{ width: "100%", marginTop: "0.25rem" }}
                 />
               </div>
               <div>
-                <label htmlFor="login-pass">Password</label>
+                <label htmlFor="login-pass" style={{ fontWeight: 600 }}>
+                  Password
+                </label>
                 <br />
                 <input
                   id="login-pass"
@@ -165,22 +195,22 @@ export const App: React.FC = () => {
                   aria-invalid={loginError ? "true" : "false"}
                   aria-describedby={loginError ? "login-err" : undefined}
                   required
-                  style={{ width: "100%" }}
+                  style={{ width: "100%", marginTop: "0.25rem" }}
                 />
               </div>
               {loginError && (
-                <p id="login-err" role="alert" style={{ color: "var(--crit-fg)", margin: 0 }}>
+                <p id="login-err" role="alert" className="alert-banner">
                   {loginError}
                 </p>
               )}
-              <button type="submit" className="primary">
-                Sign In
+              <button type="submit" className="primary" disabled={signingIn}>
+                {signingIn ? "Signing In..." : "Sign In"}
               </button>
             </form>
           </section>
         ) : (
           <>
-            <nav aria-label="Role workspaces" style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "1rem" }}>
+            <nav aria-label="Role workspaces" className="workspace-tabs">
               <button
                 type="button"
                 className={tab === "command" ? "primary" : ""}
