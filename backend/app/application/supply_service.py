@@ -66,7 +66,7 @@ from app.domain.ledger import (
     release_batch_reservation,
     reserve_batch_stock,
 )
-from app.domain.master_data import Facility, Medicine
+from app.domain.master_data import AwareClass, Facility, Medicine, VenClass
 from app.domain.optimizer import (
     CandidateTransfer,
     FacilityMedicineState,
@@ -601,6 +601,18 @@ class SupplyService:
         delta = on_hand_base - prev_on_hand
 
         if delta != 0:
+            if delta > 0 and not batches:
+                batches = (
+                    InventoryBatch(
+                        id=uuid4(),
+                        facility_id=facility_id,
+                        medicine_id=medicine_id,
+                        batch_number=f"{fac.code}-{med.sku}-01",
+                        on_hand_base=0,
+                        reserved_base=0,
+                        expiry_date=now.date() + timedelta(days=180),
+                    ),
+                )
             ev = LedgerEvent(
                 id=uuid4(),
                 facility_id=facility_id,
@@ -645,6 +657,125 @@ class SupplyService:
             "facility_code": fac.code,
             "medicine_id": str(medicine_id),
             "medicine_sku": med.sku,
+            "on_hand_base": pos.on_hand_base,
+            "daily_demand": float(daily_demand),
+            "safety_stock": int(safety_stock),
+            **recompute_out,
+        }
+
+    def create_medicine_with_stock(
+        self,
+        actor: ActorContext,
+        *,
+        sku: str,
+        name: str,
+        inn_group: str,
+        base_unit: str,
+        ven_class: str,
+        requires_cold_chain: bool,
+        unit_cost: float,
+        moq_base_units: int,
+        facility_id: UUID,
+        initial_stock_base: int,
+        daily_demand: float,
+        safety_stock: int,
+        batch_number: str,
+        expiry_days: int,
+    ) -> dict[str, Any]:
+        """Register a new medicine SKU with opening facility stock and trigger recompute."""
+        fac = self._repo.get_facility(facility_id)
+        if fac is None:
+            raise NotFoundError("FACILITY_NOT_FOUND", "Facility not found.")
+        authorize(
+            actor,
+            Action.UPDATE_FACILITY_POSITION,
+            ResourceContext(region=fac.region, facility_id=fac.id),
+        )
+        normalized_sku = sku.strip().upper()
+        if any(m.sku.upper() == normalized_sku for m in self._repo.list_medicines()):
+            raise ConflictError("DUPLICATE_SKU", f"Medicine SKU '{normalized_sku}' already exists.")
+
+        med = Medicine(
+            id=uuid4(),
+            sku=normalized_sku,
+            name=name.strip(),
+            inn_group=inn_group.strip(),
+            synonyms=(),
+            base_unit=base_unit.strip(),
+            units_per_pack=1,
+            pack_label=base_unit.strip(),
+            ven_class=VenClass(ven_class),
+            aware_class=AwareClass.ACCESS,
+            requires_cold_chain=requires_cold_chain,
+            is_controlled=False,
+            min_shelf_life_days=30,
+            unit_cost=float(unit_cost),
+            moq_base_units=int(moq_base_units),
+        )
+        self._repo.save_medicine(med)
+
+        now = self._clock.now()
+        batch = InventoryBatch(
+            id=uuid4(),
+            facility_id=facility_id,
+            medicine_id=med.id,
+            batch_number=batch_number.strip(),
+            on_hand_base=0,
+            reserved_base=0,
+            expiry_date=now.date() + timedelta(days=int(expiry_days)),
+        )
+        pos = StockPosition(
+            facility_id=facility_id,
+            medicine_id=med.id,
+            stock_version=1,
+            on_hand_base=0,
+            reserved_base=0,
+            in_transit_base=0,
+            quarantined_base=0,
+            last_count_at=now,
+        )
+        batches: tuple[InventoryBatch, ...] = (batch,)
+        if initial_stock_base > 0:
+            ev = LedgerEvent(
+                id=uuid4(),
+                facility_id=facility_id,
+                medicine_id=med.id,
+                batch_id=batch.id,
+                movement_type=MovementType.RECEIPT,
+                quantity_delta_base=int(initial_stock_base),
+                reference_id=f"NEW_MED:{normalized_sku}",
+                idempotency_key=f"med-init:{uuid4()}",
+                client_occurred_at=now,
+                server_recorded_at=now,
+            )
+            pos, batches, recorded_ev = apply_ledger_event(pos, batches, ev)
+            self._repo.append_ledger_event(recorded_ev)
+        for b in batches:
+            self._repo.save_batch(b)
+
+        self._repo.save_stock_position(
+            pos, float(daily_demand), int(safety_stock), 0.95, is_dirty=True
+        )
+        self._audit(
+            actor,
+            "CREATE_MEDICINE",
+            "MEDICINE",
+            med.id,
+            {
+                "sku": med.sku,
+                "name": med.name,
+                "facility_code": fac.code,
+                "initial_stock_base": pos.on_hand_base,
+                "daily_demand": float(daily_demand),
+            },
+            now,
+        )
+        recompute_out = self._execute_recompute(actor, force_full=True)
+        return {
+            "id": str(med.id),
+            "sku": med.sku,
+            "name": med.name,
+            "facility_code": fac.code,
             "on_hand_base": pos.on_hand_base,
             "daily_demand": float(daily_demand),
             "safety_stock": int(safety_stock),

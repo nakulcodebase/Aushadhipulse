@@ -8,6 +8,7 @@ import {
   type TransferItem
 } from "../api/client";
 import { EmptyState } from "../components/EmptyState";
+import { FacilityInventoryManager } from "../components/FacilityInventoryManager";
 import { Icon } from "../components/Icon";
 import { RiskBadge } from "../components/RiskBadge";
 import { StatusBadge } from "../components/StatusBadge";
@@ -153,7 +154,16 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
   };
 
   return (
-    <div className="frontline-grid">
+    <div className="page-stack">
+      <FacilityInventoryManager
+        user={user}
+        facilities={facilities}
+        medicines={medicines}
+        riskItems={riskItems}
+        onUpdated={refreshData}
+        announce={announce}
+      />
+      <div className="frontline-grid">
       <div className="stack-lg">
         <section className="card" aria-labelledby="offline-status-heading">
           <div className="stock-context-head">
@@ -483,6 +493,7 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
           </div>
         )}
       </section>
+      </div>
     </div>
   );
 };

@@ -25,6 +25,7 @@ from app.adapters.web.deps import (
 from app.adapters.web.schemas import (
     ApproveTransferRequest,
     BreakGlassRequest,
+    CreateMedicineRequest,
     LedgerEventRequest,
     ReceiveTransferRequest,
     RecomputeRequest,
@@ -119,6 +120,32 @@ def list_medicines(
         }
         for m in repo.list_medicines()
     ]
+
+
+@router.post("/api/v1/medicines", status_code=201)
+def create_medicine(
+    body: CreateMedicineRequest,
+    actor: Annotated[ActorContext, Depends(get_actor)],
+    svc: Annotated[SupplyService, Depends(get_supply_service)],
+) -> dict[str, Any]:
+    """Create a new medicine SKU with initial facility batch stock and recompute."""
+    return svc.create_medicine_with_stock(
+        actor,
+        sku=body.sku,
+        name=_sanitized_csv_text(body.name),
+        inn_group=_sanitized_csv_text(body.inn_group),
+        base_unit=body.base_unit,
+        ven_class=body.ven_class,
+        requires_cold_chain=body.requires_cold_chain,
+        unit_cost=body.unit_cost,
+        moq_base_units=body.moq_base_units,
+        facility_id=body.facility_id,
+        initial_stock_base=body.initial_stock_base,
+        daily_demand=body.daily_demand,
+        safety_stock=body.safety_stock,
+        batch_number=_sanitized_csv_text(body.batch_number),
+        expiry_days=body.expiry_days,
+    )
 
 
 @router.post("/api/v1/fixtures/{fixture_id}/activate")

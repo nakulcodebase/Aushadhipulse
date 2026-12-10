@@ -208,10 +208,12 @@ _POLICY_TABLE: dict[Action, _PolicyRule] = {
     ),
     Action.UPDATE_FACILITY_POSITION: _PolicyRule(
         unscoped_roles=frozenset({Role.REGIONAL_APPROVER, Role.ADMIN}),
-        scoped_checks=((frozenset({Role.FACILITY_MANAGER}), _matches_target_facility),),
+        scoped_checks=(
+            (frozenset({Role.PHARMACIST, Role.FACILITY_MANAGER}), _matches_target_facility),
+        ),
         error_code="FORBIDDEN_POSITION_UPDATE",
         error_detail=(
-            "Only REGIONAL_APPROVER, ADMIN, or target FACILITY_MANAGER may update positions."
+            "Only REGIONAL_APPROVER, ADMIN, or target facility staff may update positions."
         ),
     ),
 }

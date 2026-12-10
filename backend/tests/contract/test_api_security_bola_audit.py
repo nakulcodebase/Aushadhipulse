@@ -414,8 +414,9 @@ def test_manual_position_update_rbac_and_recompute(
 ) -> None:
     client, _, _, _ = api_env
     approver_tok = _login(client, "approver_reg")["access_token"]
-    pharm_tok = _login(client, "pharmacist_a")["access_token"]
+    pharm_a_tok = _login(client, "pharmacist_a")["access_token"]
     mgr_b_tok = _login(client, "manager_b")["access_token"]
+    auditor_tok = _login(client, "auditor_1")["access_token"]
 
     facs = client.get(
         "/api/v1/facilities", headers={"Authorization": f"Bearer {approver_tok}"}
@@ -424,34 +425,67 @@ def test_manual_position_update_rbac_and_recompute(
         "/api/v1/medicines", headers={"Authorization": f"Bearer {approver_tok}"}
     ).json()
     fac_a = next(f for f in facs if f["code"] == "FAC-A")
+    fac_b = next(f for f in facs if f["code"] == "FAC-B")
     med_x = next(m for m in meds if m["sku"] == "MED-X")
 
-    payload = {
+    payload_a = {
         "facility_id": fac_a["id"],
         "medicine_id": med_x["id"],
         "on_hand_base": 45,
         "daily_demand": 12.0,
         "safety_stock": 60,
     }
+    payload_b = {**payload_a, "facility_id": fac_b["id"]}
 
-    # PHARMACIST and cross-facility MANAGER are forbidden
-    for denied_tok in (pharm_tok, mgr_b_tok):
+    # Cross-facility BOLA (pharmacist_a -> FAC-B, manager_b -> FAC-A) and read-only AUDITOR denied
+    for denied_tok, denied_payload in (
+        (pharm_a_tok, payload_b),
+        (mgr_b_tok, payload_a),
+        (auditor_tok, payload_a),
+    ):
         denied = client.post(
             "/api/v1/positions/update",
             headers={"Authorization": f"Bearer {denied_tok}"},
-            json=payload,
+            json=denied_payload,
         )
         assert denied.status_code == 403
 
-    ok = client.post(
+    # Target facility PHARMACIST can restock/update their own facility (FAC-A)
+    ok_pharm = client.post(
         "/api/v1/positions/update",
-        headers={"Authorization": f"Bearer {approver_tok}"},
-        json=payload,
+        headers={"Authorization": f"Bearer {pharm_a_tok}"},
+        json=payload_a,
     )
-    assert ok.status_code == 200
-    body = ok.json()
-    assert body["facility_code"] == "FAC-A"
-    assert body["on_hand_base"] == 45
-    assert body["daily_demand"] == 12.0
-    assert body["safety_stock"] == 60
-    assert body["summary_rows"] > 0
+    assert ok_pharm.status_code == 200
+    assert ok_pharm.json()["on_hand_base"] == 45
+
+    # Pharmacy / Approver can add a brand-new medicine (e.g. MED-D) with initial facility stock
+    r_new_med = client.post(
+        "/api/v1/medicines",
+        headers={"Authorization": f"Bearer {pharm_a_tok}"},
+        json={
+            "sku": "MED-D",
+            "name": "Medicine D (Amoxicillin)",
+            "base_unit": "tablets",
+            "ven_class": "E",
+            "requires_cold_chain": False,
+            "unit_cost": 4.5,
+            "facility_id": fac_a["id"],
+            "initial_stock_base": 250,
+            "daily_demand": 15.0,
+            "safety_stock": 75,
+            "batch_number": "D-FAC-A-01",
+            "expiry_days": 180,
+        },
+    )
+    assert r_new_med.status_code == 201
+    created = r_new_med.json()
+    assert created["sku"] == "MED-D"
+    assert created["facility_code"] == "FAC-A"
+    assert created["on_hand_base"] == 250
+    assert created["summary_rows"] > 0
+
+    meds_after = client.get(
+        "/api/v1/medicines", headers={"Authorization": f"Bearer {pharm_a_tok}"}
+    ).json()
+    assert any(m["sku"] == "MED-D" for m in meds_after)

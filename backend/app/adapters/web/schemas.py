@@ -83,6 +83,25 @@ class UpdatePositionRequest(BaseModel):
     reference_id: str = Field(default="MANUAL_POSITION_UPDATE", min_length=1, max_length=120)
 
 
+class CreateMedicineRequest(BaseModel):
+    """Create a new medicine SKU and seed opening batch stock at a facility."""
+
+    sku: str = Field(min_length=2, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    name: str = Field(min_length=2, max_length=140)
+    inn_group: str = Field(default="General", min_length=2, max_length=120)
+    base_unit: str = Field(default="tablets", min_length=1, max_length=32)
+    ven_class: Literal["V", "E", "N"] = "E"
+    requires_cold_chain: bool = False
+    unit_cost: float = Field(default=5.0, gt=0.0, le=1_000_000.0)
+    moq_base_units: int = Field(default=10, ge=1, le=100_000)
+    facility_id: UUID
+    initial_stock_base: int = Field(ge=0, le=1_000_000)
+    daily_demand: float = Field(ge=0.1, le=100_000.0)
+    safety_stock: int = Field(ge=0, le=500_000)
+    batch_number: str = Field(default="INIT-BATCH-01", min_length=2, max_length=64)
+    expiry_days: int = Field(default=180, ge=7, le=3650)
+
+
 class FixtureSwitchResponse(BaseModel):
     """Response after switching active fixture."""
 

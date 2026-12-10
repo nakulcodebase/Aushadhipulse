@@ -316,6 +316,30 @@ class SqlAlchemySupplyRepository:
         r = self._s.get(MedicineModel, medicine_id)
         return self._to_med(r) if r is not None else None
 
+    def save_medicine(self, medicine: Medicine) -> None:
+        """Persist a new canonical medicine master record."""
+        self._s.add(
+            MedicineModel(
+                id=medicine.id,
+                sku=medicine.sku,
+                name=medicine.name,
+                inn_group=medicine.inn_group,
+                synonyms_json=json.dumps(list(medicine.synonyms)),
+                base_unit=medicine.base_unit,
+                units_per_pack=medicine.units_per_pack,
+                pack_label=medicine.pack_label,
+                ven_class=medicine.ven_class.value,
+                aware_class=medicine.aware_class.value,
+                requires_cold_chain=medicine.requires_cold_chain,
+                is_controlled=medicine.is_controlled,
+                min_shelf_life_days=medicine.min_shelf_life_days,
+                unit_cost=medicine.unit_cost,
+                moq_base_units=medicine.moq_base_units,
+                max_transfer_units_per_dispatch=medicine.max_transfer_units_per_dispatch,
+            )
+        )
+        self._s.flush()
+
     def _to_med(self, r: MedicineModel) -> Medicine:
         return Medicine(
             id=r.id,

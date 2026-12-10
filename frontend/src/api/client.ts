@@ -224,6 +224,33 @@ export const api = {
   getMedicines(): Promise<MedicineItem[]> {
     return request("/api/v1/medicines");
   },
+  createMedicine(payload: {
+    sku: string;
+    name: string;
+    inn_group?: string;
+    base_unit: string;
+    ven_class: "V" | "E" | "N";
+    requires_cold_chain: boolean;
+    unit_cost: number;
+    moq_base_units?: number;
+    facility_id: string;
+    initial_stock_base: number;
+    daily_demand: number;
+    safety_stock: number;
+    batch_number?: string;
+    expiry_days?: number;
+  }): Promise<{
+    id: string;
+    sku: string;
+    name: string;
+    facility_code: string;
+    on_hand_base: number;
+  }> {
+    return request("/api/v1/medicines", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  },
   getTransfers(lang: "en" | "hi"): Promise<TransferItem[]> {
     return request(`/api/v1/transfers?lang=${lang}`);
   },
