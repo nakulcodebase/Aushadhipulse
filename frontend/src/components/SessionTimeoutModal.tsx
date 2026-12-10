@@ -1,5 +1,6 @@
 import React, { useEffect } from "react";
 import type { Translations } from "../i18n/translations";
+import { Icon } from "./Icon";
 
 interface Props {
   open: boolean;
@@ -32,12 +33,31 @@ export const SessionTimeoutModal: React.FC<Props> = ({
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sess-title">
       <div className="modal-panel">
-        <h2 id="sess-title">{t.sessionWarningTitle}</h2>
-        <p>
-          Your 15-minute access session expires in <strong>{secondsLeft}s</strong>. Extend now to
-          avoid interrupting unsaved work.
-        </p>
-        <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+        <div className="modal-header">
+          <div>
+            <h2 id="sess-title">{t.sessionWarningTitle}</h2>
+            <p className="card-sub">Timing is adjustable — extend without losing work.</p>
+          </div>
+          <button
+            type="button"
+            className="icon-btn ghost"
+            aria-label="Dismiss session warning"
+            onClick={onDismiss}
+          >
+            <Icon name="close" size={18} />
+          </button>
+        </div>
+        <div className="modal-body">
+          <p className="alert-inline info" style={{ margin: 0 }}>
+            <Icon name="clock" size={16} />
+            Your 15-minute access session expires in <strong>{secondsLeft}s</strong>.
+          </p>
+          <p className="card-sub" style={{ margin: 0 }}>
+            Your encrypted offline queue stays intact — extend now to avoid interrupting unsaved
+            work.
+          </p>
+        </div>
+        <div className="modal-footer">
           <button type="button" className="primary" onClick={onExtend}>
             {t.extendSession}
           </button>

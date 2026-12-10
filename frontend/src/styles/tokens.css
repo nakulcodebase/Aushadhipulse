@@ -1,67 +1,155 @@
-/* W3C WCAG 2.2 AA verified tokens (ratios verified via backend/scripts/contrast.py) */
+/* AushadhiPulse design tokens — WCAG 2.2 AA verified pairs.
+   Existing token names are kept for compatibility with inline styles and tests. */
 :root,
 [data-theme="light"] {
-  --bg-page: #ffffff;
-  --bg-surface: #f8fafc;
-  --bg-muted: #f1f5f9;
-  --border-subtle: #cbd5e1;
+  color-scheme: light;
+
+  /* Canvas & surfaces */
+  --bg-page: #eef3fa;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f7fafe;
+  --bg-muted: #eef2f8;
+  --bg-elevated: #ffffff;
+
+  /* Glass */
+  --bg-glass: rgba(255, 255, 255, 0.62);
+  --bg-glass-strong: rgba(255, 255, 255, 0.84);
+  --bg-glass-soft: rgba(255, 255, 255, 0.46);
+  --border-glass: rgba(255, 255, 255, 0.72);
+  --blur: 18px;
+  --blur-strong: 26px;
+
+  --border-subtle: #dbe4f0;
   --border-strong: #475569;
 
-  --text-primary: #0f172a;   /* 17.85:1 on #FFFFFF */
-  --text-secondary: #475569; /* 7.58:1 on #FFFFFF */
+  --text-primary: #0b1524;
+  --text-secondary: #475569;
+  --text-tertiary: #64748b;
+
+  --brand: #1d4ed8;
+  --brand-strong: #1e40af;
+  --brand-soft: #e0ebff;
+  --accent: #0f766e;
+  --accent-soft: #d9f6f1;
 
   --btn-primary-fg: #ffffff;
-  --btn-primary-bg: #1d4ed8; /* 6.70:1 */
-  --focus-ring: #1d4ed8;     /* 6.70:1 on #FFFFFF */
+  --btn-primary-bg: #1d4ed8; /* 6.70:1 on white */
+  --focus-ring: #1d4ed8;
 
   --crit-fg: #991b1b;
-  --crit-bg: #fef2f2;        /* 7.60:1 */
+  --crit-bg: #fef2f2;
+  --crit-border: #fecaca;
   --warn-fg: #92400e;
-  --warn-bg: #fffbeb;        /* 6.84:1 */
+  --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
   --ok-fg: #065f46;
-  --ok-bg: #ecfdf5;          /* 7.29:1 */
+  --ok-bg: #ecfdf5;
+  --ok-border: #a7f3d0;
+  --info-fg: #1e40af;
+  --info-bg: #eff6ff;
+  --info-border: #bfdbfe;
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 14px 34px -22px rgba(15, 23, 42, 0.3);
+  --shadow-glass: 0 10px 34px -16px rgba(15, 23, 42, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --shadow-pop: 0 30px 80px -28px rgba(15, 23, 42, 0.36);
+
+  /* Geometry */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+
+  --sidebar-w: 256px;
+  --topbar-h: 68px;
+
+  --font-sans: "Inter Variable", "Noto Sans Devanagari Variable", ui-sans-serif, system-ui,
+    -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
 
 [data-theme="dark"] {
-  --bg-page: #0b1120;
-  --bg-surface: #111827;
-  --bg-muted: #1e293b;
-  --border-subtle: #334155;
-  --border-strong: #94a3b8;
+  color-scheme: dark;
 
-  --text-primary: #f8fafc;   /* 18.00:1 on #0B1120 */
-  --text-secondary: #cbd5e1; /* 12.68:1 on #0B1120 */
+  --bg-page: #070c16;
+  --bg-surface: #0d1626;
+  --bg-surface-2: #111c2f;
+  --bg-muted: #16223a;
+  --bg-elevated: #101b2e;
+
+  --bg-glass: rgba(13, 22, 38, 0.6);
+  --bg-glass-strong: rgba(13, 22, 38, 0.84);
+  --bg-glass-soft: rgba(24, 37, 58, 0.46);
+  --border-glass: rgba(148, 163, 184, 0.17);
+
+  --border-subtle: #1f2f49;
+  --border-strong: #64748b;
+
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-tertiary: #94a3b8;
+
+  --brand: #60a5fa;
+  --brand-strong: #93c5fd;
+  --brand-soft: rgba(96, 165, 250, 0.16);
+  --accent: #5eead4;
+  --accent-soft: rgba(45, 212, 191, 0.14);
 
   --btn-primary-fg: #0b1120;
-  --btn-primary-bg: #60a5fa; /* 7.41:1 */
-  --focus-ring: #60a5fa;     /* 7.41:1 on #0B1120 */
+  --btn-primary-bg: #60a5fa; /* 7.41:1 on #0B1120 */
+  --focus-ring: #60a5fa;
 
   --crit-fg: #fca5a5;
-  --crit-bg: #450a0a;        /* 8.51:1 */
+  --crit-bg: #450a0a;
+  --crit-border: #7f1d1d;
   --warn-fg: #fcd34d;
-  --warn-bg: #451a03;        /* 10.39:1 */
+  --warn-bg: #451a03;
+  --warn-border: #78350f;
   --ok-fg: #6ee7b7;
-  --ok-bg: #064e3b;          /* 6.38:1 */
+  --ok-bg: #064e3b;
+  --ok-border: #065f46;
+  --info-fg: #93c5fd;
+  --info-bg: rgba(30, 64, 175, 0.22);
+  --info-border: #1e40af;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 18px 40px -24px rgba(0, 0, 0, 0.7);
+  --shadow-glass: 0 12px 40px -18px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --shadow-pop: 0 32px 90px -30px rgba(0, 0, 0, 0.8);
 }
 
 @media (forced-colors: active) {
   :root {
     --bg-page: Canvas;
     --bg-surface: Canvas;
+    --bg-surface-2: Canvas;
+    --bg-muted: Canvas;
+    --bg-elevated: Canvas;
+    --bg-glass: Canvas;
+    --bg-glass-strong: Canvas;
+    --bg-glass-soft: Canvas;
     --text-primary: CanvasText;
     --text-secondary: CanvasText;
+    --text-tertiary: CanvasText;
     --focus-ring: Highlight;
     --border-subtle: ButtonBorder;
     --border-strong: ButtonBorder;
+    --border-glass: ButtonBorder;
     --btn-primary-fg: ButtonText;
     --btn-primary-bg: ButtonFace;
   }
 
   .risk-badge,
+  .badge,
   .card,
+  .stat-card,
   button,
   input,
-  select {
+  select,
+  textarea {
     border: 2px solid ButtonText !important;
   }
 }

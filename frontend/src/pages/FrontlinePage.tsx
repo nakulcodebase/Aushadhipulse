@@ -1,6 +1,18 @@
-import React, { useEffect, useState } from "react";
-import { api, type AuthUser, type FacilityItem, type MedicineItem, type TransferItem } from "../api/client";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  api,
+  type AuthUser,
+  type FacilityItem,
+  type MedicineItem,
+  type RiskSummaryItem,
+  type TransferItem
+} from "../api/client";
+import { EmptyState } from "../components/EmptyState";
+import { Icon } from "../components/Icon";
+import { RiskBadge } from "../components/RiskBadge";
+import { StatusBadge } from "../components/StatusBadge";
 import { offlineQueue, type OfflineLedgerPayload } from "../crypto/offlineQueue";
+import { formatDecimal, formatDos, formatNumber, formatPercent, timeLeft } from "../lib/format";
 import type { Lang, Translations } from "../i18n/translations";
 
 interface Props {
@@ -10,12 +22,22 @@ interface Props {
   announce: (msg: string) => void;
 }
 
+const ACTIONABLE_ORDER: Record<string, number> = {
+  DISPATCHED: 0,
+  APPROVED: 1,
+  PENDING_APPROVAL: 2,
+  DONOR_CONFIRMED: 3
+};
+
 export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
   const [facilities, setFacilities] = useState<FacilityItem[]>([]);
   const [medicines, setMedicines] = useState<MedicineItem[]>([]);
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
+  const [riskItems, setRiskItems] = useState<RiskSummaryItem[]>([]);
   const [selectedMed, setSelectedMed] = useState<string>("");
-  const [movementType, setMovementType] = useState<"DISPENSE" | "RECEIPT" | "ADJUSTMENT">("DISPENSE");
+  const [movementType, setMovementType] = useState<"DISPENSE" | "RECEIPT" | "ADJUSTMENT">(
+    "DISPENSE"
+  );
   const [qty, setQty] = useState<number>(10);
   const [refId, setRefId] = useState<string>("OPD-BATCH-01");
   const [receiveQtyMap, setReceiveQtyMap] = useState<Record<string, number>>({});
@@ -25,32 +47,56 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
   const [recoveryInput, setRecoveryInput] = useState<string>("");
   const [newPassSecret, setNewPassSecret] = useState<string>("");
 
-  const refreshData = async () => {
-    const [facs, meds, trs, qCnt] = await Promise.all([
+  const refreshData = useCallback(async () => {
+    const [facs, meds, trs, qCnt, dash] = await Promise.all([
       api.getFacilities(),
       api.getMedicines(),
       api.getTransfers(lang),
-      offlineQueue.countQueued().catch(() => 0)
+      offlineQueue.countQueued().catch(() => 0),
+      api.getDashboard(50).catch(() => null)
     ]);
     setFacilities(facs);
     setMedicines(meds);
-    if (!selectedMed && meds[0]) setSelectedMed(meds[0].id);
+    setSelectedMed((current) => current || meds[0]?.id || "");
     setTransfers(trs);
     setQueueCount(qCnt);
+    setRiskItems(dash?.items ?? []);
     setUnlocked(offlineQueue.isUnlocked());
-  };
-
-  useEffect(() => {
-    void refreshData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lang]);
 
+  useEffect(() => {
+    void refreshData().catch(() => {
+      announce("Unable to refresh frontline data right now.");
+    });
+  }, [refreshData, announce]);
+
   const targetFacilityId = user.facility_id ?? facilities[0]?.id ?? "";
+  const targetFacility = facilities.find((facility) => facility.id === targetFacilityId);
+
+  const stockItem = useMemo(
+    () =>
+      riskItems.find(
+        (row) => row.medicine_id === selectedMed && row.facility_id === targetFacilityId
+      ) ??
+      riskItems.find((row) => row.medicine_id === selectedMed) ??
+      null,
+    [riskItems, selectedMed, targetFacilityId]
+  );
+
+  const signedDelta = movementType === "DISPENSE" ? -Math.abs(qty) : Math.abs(qty);
+  const projectedOnHand = stockItem ? stockItem.on_hand_base + signedDelta : null;
+
+  const sortedTransfers = useMemo(
+    () =>
+      [...transfers].sort(
+        (a, b) => (ACTIONABLE_ORDER[a.status] ?? 9) - (ACTIONABLE_ORDER[b.status] ?? 9)
+      ),
+    [transfers]
+  );
 
   const handleRecordStock = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!targetFacilityId || !selectedMed) return;
-    const signedDelta = movementType === "DISPENSE" ? -Math.abs(qty) : Math.abs(qty);
     const idemp = crypto.randomUUID();
     const payload: OfflineLedgerPayload = {
       id: crypto.randomUUID(),
@@ -73,7 +119,7 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
 
     try {
       await api.postLedgerEvent(payload, idemp);
-      announce("Stock movement recorded in immutable ledger.");
+      announce("Stock movement recorded in the immutable ledger.");
       await refreshData();
     } catch {
       await offlineQueue.enqueue(payload);
@@ -105,193 +151,314 @@ export const FrontlinePage: React.FC<Props> = ({ user, lang, t, announce }) => {
   };
 
   return (
-    <div style={{ display: "grid", gap: "1rem" }}>
-      <section className="card" aria-labelledby="offline-status-heading">
-        <h2 id="offline-status-heading" style={{ marginTop: 0 }}>
-          {unlocked ? t.offlineUnlocked : t.offlineLocked}
-        </h2>
-        <p>
-          Queued encrypted offline records: <strong>{queueCount}</strong>
-        </p>
-        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="primary"
-            onClick={() => void handleSyncOffline()}
-            disabled={!unlocked || queueCount === 0}
-          >
-            {t.syncQueue} ({queueCount})
-          </button>
-          <button
-            type="button"
-            onClick={async () => {
-              const res = await offlineQueue.initializeOrUnlock("device-demo-key");
-              setUnlocked(offlineQueue.isUnlocked());
-              if (res.recoveryKey) setRecoveryKeyBanner(res.recoveryKey);
-              announce("Offline queue unlocked.");
-            }}
-          >
-            Unlock / Generate Device Recovery Key
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              offlineQueue.lock();
-              setUnlocked(false);
-              announce("Offline DEK zeroized in memory; queued records remain encrypted.");
-            }}
-          >
-            Lock Queue (Idle Zeroize)
-          </button>
+    <div className="frontline-grid">
+      <div className="stack-lg">
+        <section className="card" aria-labelledby="offline-status-heading">
+          <div className="stock-context-head">
+            <div>
+              <h2 id="offline-status-heading" className="card-title">
+                Offline queue
+              </h2>
+              <p className="card-sub">
+                AES-256-GCM · queued encrypted records: <strong>{queueCount}</strong>
+              </p>
+            </div>
+            <span className={`badge ${unlocked ? "healthy" : "warning"}`}>
+              <span className="badge-dot" aria-hidden="true" />
+              {unlocked ? "Unlocked" : "Locked"}
+            </span>
+          </div>
+
+          <div className="field-row" style={{ marginTop: "1rem" }}>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void handleSyncOffline()}
+              disabled={!unlocked || queueCount === 0}
+            >
+              <Icon name="refresh" size={15} />
+              {t.syncQueue} ({queueCount})
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await offlineQueue.initializeOrUnlock("device-demo-key");
+                setUnlocked(offlineQueue.isUnlocked());
+                if (res.recoveryKey) setRecoveryKeyBanner(res.recoveryKey);
+                announce("Offline queue unlocked.");
+              }}
+            >
+              <Icon name="lock" size={15} />
+              Unlock / generate key
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                offlineQueue.lock();
+                setUnlocked(false);
+                announce("Offline DEK zeroized in memory; queued records remain encrypted.");
+              }}
+            >
+              <Icon name="wifi-off" size={15} />
+              Lock queue
+            </button>
+          </div>
+
+          {recoveryKeyBanner && (
+            <div style={{ marginTop: "0.9rem" }}>
+              <p className="card-sub" style={{ marginBottom: "0.35rem" }}>
+                Save this 256-bit recovery key — password-reset protection
+              </p>
+              <code className="code-block">{recoveryKeyBanner}</code>
+            </div>
+          )}
+
+          <details className="disclosure" style={{ marginTop: "0.9rem" }}>
+            <summary>Recover after a password reset</summary>
+            <div className="disclosure-body">
+              <form onSubmit={handleRecoveryRewrap} className="stack-sm">
+                <div className="field">
+                  <label htmlFor="rec-key-in">Recovery key</label>
+                  <input
+                    id="rec-key-in"
+                    value={recoveryInput}
+                    onChange={(event) => setRecoveryInput(event.target.value)}
+                    placeholder="Paste saved recovery key"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="new-pw-in">New password secret</label>
+                  <input
+                    id="new-pw-in"
+                    type="password"
+                    value={newPassSecret}
+                    onChange={(event) => setNewPassSecret(event.target.value)}
+                  />
+                </div>
+                <button type="submit">Unwrap DEK &amp; re-wrap</button>
+              </form>
+            </div>
+          </details>
+        </section>
+
+        <section className="card solid" aria-labelledby="dispense-form-heading">
+          <div className="card-header">
+            <div>
+              <h2 id="dispense-form-heading" className="card-title">
+                Record a stock movement
+              </h2>
+              <p className="card-sub">
+                {targetFacility
+                  ? `${targetFacility.code} · ${targetFacility.name}`
+                  : "Operating facility"}
+              </p>
+            </div>
+            <span className="badge brand">
+              <Icon name="frontline" size={13} />
+              Immutable ledger
+            </span>
+          </div>
+
+          <form onSubmit={handleRecordStock} className="form-grid">
+            <div className="field span-2">
+              <label htmlFor="fl-med">Medicine</label>
+              <select
+                id="fl-med"
+                value={selectedMed}
+                onChange={(event) => setSelectedMed(event.target.value)}
+              >
+                {medicines.map((medicine) => (
+                  <option key={medicine.id} value={medicine.id}>
+                    {medicine.sku} — {medicine.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {stockItem && (
+              <div className="stock-context span-2">
+                <div className="stock-context-head">
+                  <span className="stock-context-title">Current position</span>
+                  <RiskBadge level={stockItem.risk_level} />
+                </div>
+                <div className="stock-context-grid">
+                  <div className="fact">
+                    <span className="fact-label">On hand</span>
+                    <span className="fact-value">{formatNumber(stockItem.on_hand_base)}</span>
+                  </div>
+                  <div className="fact">
+                    <span className="fact-label">DOS P50</span>
+                    <span className="fact-value">{formatDos(stockItem.dos_p50)}</span>
+                  </div>
+                  <div className="fact">
+                    <span className="fact-label">P10–P90</span>
+                    <span className="fact-value">
+                      {formatDecimal(stockItem.dos_p10)}–{formatDecimal(stockItem.dos_p90)}d
+                    </span>
+                  </div>
+                  <div className="fact">
+                    <span className="fact-label">Stockout risk</span>
+                    <span className="fact-value">
+                      {formatPercent(stockItem.stockout_probability)}
+                    </span>
+                  </div>
+                </div>
+                {projectedOnHand !== null && (
+                  <div className={`preview-line${projectedOnHand < 0 ? " negative" : ""}`}>
+                    <span>
+                      Projected on-hand after this movement
+                      {projectedOnHand < 0 ? " (below zero)" : ""}
+                    </span>
+                    <span>{formatNumber(projectedOnHand)} units</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="field span-2">
+              <span className="field-label">Movement type</span>
+              <div className="segmented" role="group" aria-label="Movement type">
+                {(["DISPENSE", "RECEIPT", "ADJUSTMENT"] as const).map((type) => (
+                  <button
+                    key={type}
+                    type="button"
+                    aria-pressed={movementType === type}
+                    onClick={() => setMovementType(type)}
+                  >
+                    {type.charAt(0) + type.slice(1).toLowerCase()}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="fl-qty">Quantity (base units)</label>
+              <input
+                id="fl-qty"
+                type="number"
+                min={1}
+                max={100000}
+                value={qty}
+                onChange={(event) => setQty(Number(event.target.value))}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="fl-ref">Reference / lot note</label>
+              <input
+                id="fl-ref"
+                value={refId}
+                onChange={(event) => setRefId(event.target.value)}
+                maxLength={80}
+              />
+            </div>
+
+            <div className="span-2">
+              <button type="submit" className="primary frontline-action">
+                <Icon name="check" size={16} />
+                Record stock event
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <section className="card solid" aria-labelledby="fl-transfers-heading">
+        <div className="card-header">
+          <div>
+            <h2 id="fl-transfers-heading" className="card-title">
+              My transfers
+            </h2>
+            <p className="card-sub">Confirm donor batches and receive incoming shipments.</p>
+          </div>
+          <span className="badge neutral">{sortedTransfers.length} active</span>
         </div>
 
-        {recoveryKeyBanner && (
-          <p role="status" style={{ marginTop: "0.75rem" }}>
-            <strong>Save this 256-bit Recovery Key (Erratum #7 password-reset protection):</strong>{" "}
-            <code>{recoveryKeyBanner}</code>
-          </p>
-        )}
-
-        {!unlocked && (
-          <form onSubmit={handleRecoveryRewrap} style={{ marginTop: "0.75rem", display: "grid", gap: "0.5rem" }}>
-            <label htmlFor="rec-key-in">Recovery Key (after password reset)</label>
-            <input
-              id="rec-key-in"
-              value={recoveryInput}
-              onChange={(e) => setRecoveryInput(e.target.value)}
-              placeholder="Paste saved recovery key"
-            />
-            <label htmlFor="new-pw-in">New Password Secret</label>
-            <input
-              id="new-pw-in"
-              type="password"
-              value={newPassSecret}
-              onChange={(e) => setNewPassSecret(e.target.value)}
-            />
-            <button type="submit">Unwrap DEK &amp; Re-wrap</button>
-          </form>
-        )}
-      </section>
-
-      <section className="card" aria-labelledby="dispense-form-heading">
-        <h2 id="dispense-form-heading" style={{ marginTop: 0 }}>
-          1. Record Dispensing / Stock Count
-        </h2>
-        <form onSubmit={handleRecordStock} style={{ display: "grid", gap: "0.75rem" }}>
-          <div>
-            <label htmlFor="fl-med">Medicine</label>
-            <br />
-            <select
-              id="fl-med"
-              value={selectedMed}
-              onChange={(e) => setSelectedMed(e.target.value)}
-            >
-              {medicines.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.sku} — {m.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label htmlFor="fl-mtype">Movement Type</label>
-            <br />
-            <select
-              id="fl-mtype"
-              value={movementType}
-              onChange={(e) =>
-                setMovementType(e.target.value as "DISPENSE" | "RECEIPT" | "ADJUSTMENT")
-              }
-            >
-              <option value="DISPENSE">DISPENSE</option>
-              <option value="RECEIPT">RECEIPT</option>
-              <option value="ADJUSTMENT">ADJUSTMENT</option>
-            </select>
-          </div>
-          <div>
-            <label htmlFor="fl-qty">Quantity (Base Units)</label>
-            <br />
-            <input
-              id="fl-qty"
-              type="number"
-              min={1}
-              max={100000}
-              value={qty}
-              onChange={(e) => setQty(Number(e.target.value))}
-            />
-          </div>
-          <div>
-            <label htmlFor="fl-ref">Reference / Lot Note</label>
-            <br />
-            <input
-              id="fl-ref"
-              value={refId}
-              onChange={(e) => setRefId(e.target.value)}
-              maxLength={80}
-            />
-          </div>
-          <button type="submit" className="primary frontline-action">
-            Record Stock Event
-          </button>
-        </form>
-      </section>
-
-      <section className="card" aria-labelledby="fl-transfers-heading">
-        <h2 id="fl-transfers-heading" style={{ marginTop: 0 }}>
-          2. Verify Physical Shelf (Donor) &amp; 3. Receive Shipment
-        </h2>
-        {transfers.length === 0 ? (
-          <p>No active transfers for your facility.</p>
+        {sortedTransfers.length === 0 ? (
+          <EmptyState
+            icon="truck"
+            title="No active transfers"
+            text="Transfers involving your facility will appear here."
+          />
         ) : (
-          <div style={{ display: "grid", gap: "0.75rem" }}>
-            {transfers.map((tr) => (
-              <article key={tr.id} className="card">
-                <p style={{ margin: "0 0 0.4rem" }}>
-                  <strong>
-                    {tr.medicine_sku} ({tr.quantity_base} units)
-                  </strong>{" "}
-                  | {tr.from_facility_code} &rarr; {tr.to_facility_code} | Status:{" "}
-                  <strong>{tr.status}</strong>
-                </p>
-                {tr.status === "APPROVED" && (
+          <div className="stack-md">
+            {sortedTransfers.map((transfer) => (
+              <article key={transfer.id} className="transfer-card">
+                <div className="transfer-head">
+                  <div className="transfer-title">
+                    <span className="transfer-sku">
+                      {transfer.medicine_sku} · {formatNumber(transfer.quantity_base)} units
+                    </span>
+                    <span className="transfer-med">
+                      {transfer.from_facility_code} →{" "}
+                      {transfer.to_facility_code}
+                    </span>
+                  </div>
+                  <StatusBadge status={transfer.status} />
+                </div>
+
+                <div className="meta-row">
+                  <span>
+                    TTL: <strong>{timeLeft(transfer.expires_at)}</strong>
+                  </span>
+                  <span>
+                    Received: <strong>{formatNumber(transfer.received_qty_base)}</strong>
+                  </span>
+                </div>
+
+                {transfer.status === "APPROVED" && (
                   <button
                     type="button"
                     className="primary frontline-action"
                     onClick={async () => {
-                      await api.donorConfirm(tr.id);
+                      await api.donorConfirm(transfer.id);
                       announce("Donor physical batch confirmed (DONOR_CONFIRMED).");
                       await refreshData();
                     }}
                   >
+                    <Icon name="check" size={16} />
                     {t.donorConfirm}
                   </button>
                 )}
-                {tr.status === "DISPATCHED" && (
-                  <div style={{ display: "grid", gap: "0.5rem" }}>
-                    <label htmlFor={`recv-${tr.id}`}>Received Quantity</label>
-                    <input
-                      id={`recv-${tr.id}`}
-                      type="number"
-                      min={0}
-                      max={tr.quantity_base}
-                      value={receiveQtyMap[tr.id] ?? tr.quantity_base}
-                      onChange={(e) =>
-                        setReceiveQtyMap((m) => ({ ...m, [tr.id]: Number(e.target.value) }))
-                      }
-                    />
+
+                {transfer.status === "DISPATCHED" && (
+                  <div className="stack-sm">
+                    <div className="field">
+                      <label htmlFor={`recv-${transfer.id}`}>Received quantity</label>
+                      <input
+                        id={`recv-${transfer.id}`}
+                        type="number"
+                        min={0}
+                        max={transfer.quantity_base}
+                        value={receiveQtyMap[transfer.id] ?? transfer.quantity_base}
+                        onChange={(event) =>
+                          setReceiveQtyMap((map) => ({
+                            ...map,
+                            [transfer.id]: Number(event.target.value)
+                          }))
+                        }
+                      />
+                    </div>
                     <button
                       type="button"
                       className="primary frontline-action"
                       onClick={async () => {
-                        const rQty = receiveQtyMap[tr.id] ?? tr.quantity_base;
-                        await api.receiveTransfer(tr.id, rQty);
-                        announce(`Shipment receipt logged (${rQty} units).`);
+                        const receivedQty = receiveQtyMap[transfer.id] ?? transfer.quantity_base;
+                        await api.receiveTransfer(transfer.id, receivedQty);
+                        announce(`Shipment receipt logged (${receivedQty} units).`);
                         await refreshData();
                       }}
                     >
+                      <Icon name="package" size={16} />
                       {t.receive}
                     </button>
                   </div>
+                )}
+
+                {transfer.status === "PENDING_APPROVAL" && (
+                  <p className="card-sub" style={{ margin: 0 }}>
+                    Awaiting approver action — no physical step required yet.
+                  </p>
                 )}
               </article>
             ))}
