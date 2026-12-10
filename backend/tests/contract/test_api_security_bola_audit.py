@@ -378,7 +378,9 @@ def test_database_url_normalization_and_unmigrated_500_problem_json(tmp_path: An
         "postgresql+psycopg://localhost:5432/db"
     )
     assert (
-        normalize_database_url("postgresql://localhost:5432/db?sslmode=require")
+        normalize_database_url(
+            "postgresql://localhost:5432/db?sslmode=require&supa=base-pooler.x&pgbouncer=true"
+        )
         == "postgresql+psycopg://localhost:5432/db?sslmode=require"
     )
     assert normalize_database_url("sqlite:///./local.db") == "sqlite:///./local.db"

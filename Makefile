@@ -39,7 +39,7 @@ simulate:
 	$(PYTHON) backend/scripts/simulate.py --seeds 10
 
 seed:
-	$(PYTHON) backend/scripts/seed.py
+	cd backend && .venv/bin/alembic upgrade head && .venv/bin/python scripts/seed.py --fixture operational_multibatch
 
 dev:
-	$(VENV_BIN)/uvicorn main:app --app-dir backend --reload --port 8000
+	cd backend && .venv/bin/uvicorn main:app --reload --port 8000

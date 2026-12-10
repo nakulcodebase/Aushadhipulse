@@ -22,6 +22,8 @@ def _get_url() -> str:
     raw = (
         os.environ.get("DIRECT_DATABASE_URL")
         or os.environ.get("DATABASE_URL")
+        or os.environ.get("POSTGRES_URL_NON_POOLING")
+        or os.environ.get("POSTGRES_URL")
         or config.get_main_option("sqlalchemy.url")
         or "sqlite:///./aushadhipulse_dev.sqlite3"
     )

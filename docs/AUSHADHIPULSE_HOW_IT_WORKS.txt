@@ -1,0 +1,403 @@
+================================================================================
+AUSHADHIPULSE — COMPLETE TECHNICAL ARCHITECTURE & END-TO-END SYSTEM WALKTHROUGH
+================================================================================
+Version Reference: Blueprint v4.2 (with all 9 Blueprint Errata applied)
+Deployment Target: Vercel (Vite Static Frontend + FastAPI Python Serverless API)
+Simulated Data Only — Zero Patient PHI / PII
+
+--------------------------------------------------------------------------------
+1. SYSTEM OVERVIEW & CORE MISSION
+--------------------------------------------------------------------------------
+AushadhiPulse is a human-in-the-loop medicine supply intelligence platform built
+to prevent public-health clinic stockouts, rescue expiring lots, coordinate
+inter-facility redistribution, and offset unnecessary procurement.
+
+All five core capabilities operate end-to-end on two switchable simulated
+fixtures:
+  1. Probabilistic Stockout Intelligence (forecasting + uncertainty bands + DOS)
+  2. Expiry Intelligence (daily FEFO lot depletion + rescue directives)
+  3. Smart Redistribution (two-stage batch MILP + 2-hop Vital relays + fallback)
+  4. Transfer-Before-Buy Procurement Planning (offset-adjusted 0-1 knapsack)
+  5. Grounded Bilingual Explainability (deterministic en/hi + regex verifier)
+
+Design guarantees verified across the codebase:
+  - Pure, deterministic, framework-free domain core (Clock and RNG injected).
+  - Deny-by-default authorization (`authorize`) paired with PostgreSQL RLS.
+  - Cryptographically chained audit log with Ed25519 checkpoints.
+  - WCAG 2.2 AA accessibility with multi-channel encodings and chart-table parity.
+
+--------------------------------------------------------------------------------
+2. HEXAGONAL ARCHITECTURE & CODE BOUNDARIES
+--------------------------------------------------------------------------------
+Module dependencies are strictly enforced via `import-linter` (`backend/pyproject.toml`):
+  Layer 1 (outer): app.adapters   (FastAPI HTTP routers, SQLAlchemy PG/SQLite DB,
+                                   SciPy HiGHS solver, LightGBM inference, fpdf2)
+  Layer 2 (middle): app.application (Use-case orchestration, AuthService,
+                                     SupplyService, table-driven authz, audit,
+                                     RFC 9457 error hierarchy, evidence mapping)
+  Layer 3 (inner):  app.domain    (Pure clinical/math/governance engine; zero
+                                   imports from fastapi, sqlalchemy, adapters,
+                                   application, fixtures, datetime.now, or random)
+
+Verification: `lint-imports pyproject.toml` analyzes 82 files and 300
+dependencies (`Hexagonal Architecture Layering KEPT`, `Domain Pure Core
+Independence KEPT` — 2/2 contracts kept, 0 broken).
+
+Domain Ports (`backend/app/domain/ports/`):
+  - `Clock` (`clock.py`): Supplies `now()` and `today()` deterministically.
+  - `RngPort` (`rng.py`): Seeded sampling interface (`normal`, `poisson`,
+    `gamma`, `uniform`).
+  - `QuantileForecasterPort` (`forecaster.py`): Predicts `p10_daily`, `p50_daily`,
+    `p90_daily`, and per-feature attributions.
+  - `SolverPort` (`solver.py`): Solves `MilpSpec` linear programs within
+    `time_limit_ms=300` and `relative_mip_gap`.
+  - Phase-2 Ports Only (`channels.py`): `SmsWhatsappIntakePort`,
+    `VoiceOcrIntakePort`, and `IoTColdChainTelemetryPort` expose typed interfaces
+    only (unimplemented in MVP by design).
+
+--------------------------------------------------------------------------------
+3. CANONICAL MASTER DATA & CLINICAL TIERS (`app/domain/master_data.py`)
+--------------------------------------------------------------------------------
+1. `VenClass` (WHO/NHM Vital-Essential-Nonessential):
+   - V (Vital):        weight=3.0, service_level=0.99, z_score=2.33, approval_ttl=4h
+   - E (Essential):    weight=2.0, service_level=0.95, z_score=1.65, approval_ttl=24h
+   - N (Nonessential): weight=1.0, service_level=0.90, z_score=1.28, approval_ttl=24h
+
+2. `Medicine`:
+   - `horizon_days`: 7 days for cold-chain biologics (`requires_cold_chain=True`),
+     14 days for ambient medicines.
+   - Unit-of-Measure conversions: `packs_to_base(packs)` and
+     `format_quantity(quantity_base)` (e.g., `"70 strips (700 tabs)"`).
+   - Stewardship & flags: `AwareClass` (`ACCESS`, `WATCH`, `RESERVE`,
+     `NOT_APPLICABLE`), `is_controlled`, `min_shelf_life_days`, `moq_base_units`,
+     `max_transfer_units_per_dispatch`.
+   - `resolve_medicine_by_term`: case-insensitive match by SKU, name, INN group,
+     or synonym list.
+
+3. `Facility`:
+   - Hierarchy tiers: `SHC`, `PHC`, `CHC`.
+   - Guardrail flags & budgets: `region`, `has_cold_chain`,
+     `is_cold_chain_verified`, `is_controlled_licensed`, `catchment_pop`,
+     `procurement_budget_remaining`, `transport_budget_remaining`.
+
+--------------------------------------------------------------------------------
+4. APPEND-ONLY LEDGER & STALENESS QUARANTINE
+--------------------------------------------------------------------------------
+A. Inventory Ledger (`app/domain/ledger.py`)
+   Every physical stock movement (`RECEIPT`, `DISPENSE`, `TRANSFER_OUT`,
+   `TRANSFER_IN`, `ADJUSTMENT`, `EXPIRY_WRITE_OFF`, `IN_TRANSIT_WRITE_OFF`) is
+   appended immutably and applied by `apply_ledger_event()`:
+   - Negative Stock Protection: If `on_hand_base + delta < 0`, `on_hand_base` is
+     clamped to `0`, `is_negative_collision` becomes `True`, `outbound_frozen`
+     becomes `True`, and physical verification is required before outbound moves.
+   - Optimistic Concurrency: Every mutation increments `stock_version`.
+   - Lot Reservations: `reserve_batch_stock()` / `release_batch_reservation()`
+     lock/unlock specific `InventoryBatch.reserved_base` units against ATP
+     (`unreserved_base = max(0, on_hand_base - reserved_base)`).
+   - DB Immutability: Both PostgreSQL triggers (`aushadhi_prevent_mutation()`)
+     and SQLite test triggers abort any `UPDATE` or `DELETE` on `audit_logs`
+     and `inventory_ledger`.
+
+B. Data Freshness & Quarantine (`app/domain/staleness.py`)
+   - Effective stock: `max(0, last_count + receipts - estimated_demand)`.
+   - Confidence score decays by `min(0.65, days_stale * 0.04)`, plus `-0.25`
+     for cold-start (`uncensored_history_days < 14`), plus `-0.50` on negative
+     collision (clamped to `[0.05, 1.0]`, and `<= 0.35` on collision).
+   - Any position with `has_negative_collision=True` or `confidence < 0.60` is
+     frozen (`outbound_frozen=True`, `recommended_action="VERIFY_STOCK_FIRST"`).
+
+--------------------------------------------------------------------------------
+5. PROBABILISTIC FORECASTING, CENSORING IMPUTATION & DRIFT
+--------------------------------------------------------------------------------
+A. Causal Censored Demand Imputation (`app/domain/imputation.py`, Erratum #8)
+   Zero-closing-stock days understate true patient demand. To eliminate
+   look-ahead leakage in rolling-origin backtests:
+   - Partial stockouts (`0 < open_hours < 8`): scaled proportionally by
+     `8.0 / open_hours[t]` and capped using only strictly prior uncensored
+     observations (`[:t]`, 95th percentile).
+   - Full zero-stock days (`closing_stock <= 0` and `dispensed <= 0`): imputed
+     from strictly causal past window `[max(0, t-14), t-1]` via EWMA weights
+     (`alpha=0.35`), falling back to prior uncensored median or `tier_peer_daily_prior`.
+
+B. Syntetos-Boylan Demand Classification & Model Routing (`app/domain/forecasting.py`)
+   1. Cold-Start (`uncensored_days_count < 14`): uses catchment-scaled peer tier
+      prior (`TIER_PEER_COLD_START`).
+   2. Computes Average Demand Interval (`ADI`) and squared Coefficient of
+      Variation (`CV^2`) using Syntetos-Boylan-Croston cutoffs (`ADI=1.32`,
+      `CV^2=0.49`):
+      - `SMOOTH` (`ADI < 1.32, CV^2 < 0.49`): `LightGbmQuantileAdapter` (`p10`,
+        `p50`, `p90`) using 8 features + LightGBM built-in `pred_contrib=True`
+        TreeSHAP explanations (3 compact text boosters totaling ~173 KB, zero
+        `shap` or `statsforecast` packages). Falls back to `EWMA_FALLBACK` when
+        no adapter is passed.
+      - `ERRATIC` (`ADI < 1.32, CV^2 >= 0.49`): LightGBM predictions widened by
+        conformal quantile interval (`LIGHTGBM_CONFORMAL`).
+      - `INTERMITTENT` (`ADI >= 1.32, CV^2 < 0.49`): Vectorized NumPy SBA
+        (`forecast_sba`) with `(1 - alpha/2)` Croston debiasing.
+      - `LUMPY` (`ADI >= 1.32, CV^2 >= 0.49`): Vectorized NumPy TSB
+        (`forecast_tsb`) updating occurrence probability every period.
+   3. Horizon Distribution: Uses Negative Binomial (`scipy.stats.nbinom`) when
+      overdispersed (`var_h > 1.01 * mu_h`), else Poisson (`scipy.stats.poisson`),
+      producing `horizon_p10`, `horizon_p50`, `horizon_p90`, `dos_p10..dos_p90`,
+      and `stockout_probability`.
+
+C. Empirical Lead Time & Safety Stock (`app/domain/lead_time.py`)
+   - Mean demand during lead time: `mu_ltd = mean_L * mean_D`
+   - Variance during lead time:   `var_ltd = mean_L * var_D + (mean_D^2) * var_L`
+   - If lead-time CV (`std_L / mean_L`) > `0.5`: uses exact Gamma inverse-CDF
+     quantile (`scipy.stats.gamma.ppf`) at the medicine's VEN service level
+     (`0.99` / `0.95` / `0.90`) minus `mu_ltd`.
+   - Else: uses Normal `ven_class.z_score * sqrt(var_ltd)`.
+
+D. Drift Governance (`evaluate_drift_metrics`)
+   - Triggers `drift_alert=True` when relative WAPE increases by `> 15%` over
+     baseline or `|bias| > 12%`.
+
+--------------------------------------------------------------------------------
+6. FEFO EXPIRY INTELLIGENCE (`app/domain/expiry.py`)
+--------------------------------------------------------------------------------
+`simulate_fefo_expiry()` simulates day-by-day consumption across `horizon_days`:
+  - Only active non-quarantined lots with `unreserved_base > 0` participate,
+    ordered strictly by earliest `expiry_date` (First-Expired, First-Out).
+  - Each day depletes `daily_demand` from non-expired batches first, then
+    writes off remaining stock whose `expiry_date` expires at end of that day.
+  - Per-batch directives assigned:
+      - `RETURN_OR_WRITEOFF`: already expired or `days_to_expiry <= min_shelf_life_days`
+      - `RESCUE_TRANSFER`: projected expiry > 0 beyond minimum transit shelf life
+      - `PRIORITIZE_DISPENSE`: expires within horizon but expected to be consumed
+      - `HEALTHY`: expires safely beyond horizon
+
+--------------------------------------------------------------------------------
+7. TWO-STAGE MILP REDISTRIBUTION & GUARDRAILS (`app/domain/optimizer.py`)
+--------------------------------------------------------------------------------
+Solved via `HighsMilpSolverAdapter` (`scipy.optimize.milp` / HiGHS, 300 ms limit
+per medicine, relative MIP gap `1e-6`), decoupled behind `SolverPort`.
+
+Stage 1 (`solve_stage1_medicine` per imbalanced medicine):
+  1. Partition Facilities (`_partition_donors_and_recipients`):
+     - `need_h = daily_demand * horizon_days + safety_stock`
+     - Donor ATP = `floor((on_hand - reserved) - need_h)` when surplus >= 1.
+     - Recipient deficit = `need_h - (on_hand + in_transit)` when > 0.
+     - Blocked donors/recipients generate explicit `GuardrailBlock` records
+       (`LOW_CONFIDENCE_QUARANTINED`, `DONOR_NEGATIVE_ATP`, etc.).
+  2. Arc Filtering & 2-Hop Relays (`_collect_feasible_arcs`):
+     - Checks donor & recipient confidence (`>= 0.60`), donor not frozen.
+     - Cold-chain meds check verified fridge at donor, recipient, lane, and hub.
+     - Controlled meds check licensing at recipient and relay hub.
+     - For Vital (`VenClass.V`) medicines only, if a deficient clinic has no
+       feasible direct arc, eligible 2-hop `RelayCorridor` routes are added.
+  3. MILP Formulation (`_Stage1MilpBuilder`):
+     - Integer batch flows `x_{a,b}` with binary arc selectors `y_{a,b}` & `z_a`,
+       requiring arrival remaining shelf life `>= min_arrival_shelf_life` (`3` d),
+       semi-continuous `L_min` lot sizes, lane/medicine per-dispatch caps, and
+       strict donor safety-stock preservation (`sum_out(x) <= ATP_donor`).
+     - Piecewise inverse-DOS deficit shortage penalties prioritize the most
+       urgent clinic when total ATP < total deficit.
+     - Asymmetric expiry objective balances donor wastage (`1.0 * pi_exp`) vs.
+       recipient overstock wastage (`1.5 * pi_exp`).
+     - Erratum #5 Recipient FEFO Guard: for each distinct arrival deadline
+       `T_k = expiry_b - transit_a`, recipient's existing lots expiring <= `T_k`
+       are consumed first; any transferred excess beyond
+       `max(0, demand * T_k - existing_before)` incurs the `1.5x` wastage penalty.
+  4. Timeout Fallback (`greedy_atp_fallback`):
+     - If HiGHS returns infeasible / times out, allocates FEFO batches greedily
+       to lowest-DOS recipients without violating ATP or shelf-life invariants.
+
+Stage 2 (`consolidate_vehicle_routes` & `run_two_stage_optimization`):
+  - Aggregates Stage-1 transfers (decomposing 2-hop relays into physical legs)
+    against vehicle weight/volume caps and donor transport budgets.
+  - Saturated arcs receive `+50.0` shadow-price penalty and Stage-1 re-solves
+    up to `max_feedback_iters=2`.
+
+--------------------------------------------------------------------------------
+8. PROCUREMENT PLANNER & WHAT-IF SIMULATOR
+--------------------------------------------------------------------------------
+A. Transfer-Before-Buy Bounded Knapsack (`app/domain/procurement.py`)
+   - `gross_deficit = ceil(target - (on_hand + in_transit))`
+   - `net_deficit = max(0, gross_deficit - inbound_transfer_offset)`
+   - Rounds `rec_qty` to `moq_base_units` and caps at 90-day shelf-life demand.
+   - Scores items by `ven_weight * max(0.05, p_stockout) * (net_deficit / demand)`.
+   - Solves exact 0-1 DP knapsack discretized in INR 100 steps (`cap <= 20,000`),
+     with automatic value-per-rupee greedy fallback for larger budgets.
+   - Reports exact `procurement_savings_inr` avoided via inbound transfers.
+
+B. Counterfactual What-If Simulator (`app/domain/what_if.py`, `POST /api/v1/simulator/what-if`)
+   - Applies `outbreak_surge_pct` (`surge_mult = max(0.2, 1 + pct/100)`) and
+     `lead_time_delay_days` over cached baseline states without mutating DB state.
+   - Recomputes DOS, Normal/Gamma safety stock, and Two-Stage MILP transfers.
+   - Protected by PostgreSQL token bucket (`whatif:{actor.id}`, cap 15, 0.5/s).
+
+--------------------------------------------------------------------------------
+9. GROUNDED EXPLANATIONS & PRINTABLE GATE PASS PDF
+--------------------------------------------------------------------------------
+- Schema (`app/domain/explanations.py` + `app/application/evidence_mapper.py`):
+  `ExplanationEvidence` stores causal `primary_driver`, feature attributions,
+  affected facilities/batches, `recommended_action`, before/after DOS/wastage
+  uncertainty ranges, and `data_caveats`.
+- Bilingual Narrator: `render_deterministic_narrative(ev, lang)` renders grounded
+  English (`en`) or Hindi (`hi`) text directly from `ExplanationEvidence`.
+- Anti-Hallucination Gate: `verify_llm_narrative()` extracts every number and
+  `FAC-/MED-/B-` identifier via regex and rejects any narrative containing
+  tokens absent from `ExplanationEvidence`.
+- Printable PDF (`app/adapters/pdf/transfer_pdf.py`): Pure-Python `fpdf2` builds
+  an A4 Transfer Proposal & Gate Pass PDF (`GET /api/v1/transfers/{id}/document.pdf`)
+  with Latin-1 normalization and 3 physical sign-off blocks — zero Chromium binaries.
+
+--------------------------------------------------------------------------------
+10. GOVERNANCE, SECURITY & AUDIT INTEGRITY
+--------------------------------------------------------------------------------
+A. Transfer Governance & TOCTOU (`app/domain/governance.py`)
+   - Proposal lifecycle spans DRAFT -> PENDING_APPROVAL -> APPROVED / EXPIRED ->
+     DONOR_CONFIRMED -> DISPATCHED -> RECEIVED / PARTIALLY_RECEIVED (plus REJECTED /
+     CANCELLED).
+   - Segregation of Duties (`check_segregation_of_duties`): blocks approval if
+     `actor.id == proposer` OR `actor.delegated_from_id == proposer` (SoD preserved
+     across delegation).
+   - TOCTOU Revalidation (`check_hard_transfer_invariants`): re-checks TTL,
+     outbound freeze, confidence >= 0.60, batch not quarantined, >= 1d shelf life,
+     batch ATP, and donor safety reserve at BOTH approval and dispatch; failures
+     automatically transition the proposal to `EXPIRED` and release locks.
+   - Break-Glass Override (`approve_break_glass`, Erratum #6): restricted solely to
+     `VenClass.V` with dual signatures from one `FACILITY_MANAGER` and one distinct
+     `REGIONAL_APPROVER` (ADMIN explicitly excluded), clinical reason >= 10 chars,
+     SoD enforced on both signers, and sets a 24h audit escalation timestamp.
+
+B. Authentication, Authorization & Isolation
+   - Passwords hashed with Argon2id (`memory_cost=65536, time_cost=3, p=4`).
+   - DB-backed login token bucket (`20` capacity, `0.5/s`) + progressive 5-failure
+     account lockout for 15 minutes (`AUTH_LOGIN_FAILED` audited).
+   - 15-minute HS256 JWT (kept in memory in the browser, never localStorage) +
+     rotating httpOnly `Strict` refresh cookie (`family_id` reuse triggers
+     immediate family-wide revocation + CRITICAL audit log) + double-submit
+     `X-CSRF-Token` validation on `/refresh`.
+   - Step-Up Authorization: `POST /api/v1/transfers/{id}/step-up` generates a
+     single-use 8-char in-app approval code (Erratum #4: never SMS) bound to
+     `SHA256(proposal_id || qty || stock_version)` (5-min expiry), or accepts
+     WebAuthn ECDSA P-256 assertion signatures.
+   - Table-driven `authorize(actor, action, resource)` (`app/application/authz.py`)
+     enforces deny-by-default RBAC + cross-region + facility scoping.
+   - PostgreSQL RLS (`0001_initial_schema.py` & `session.py`): uses
+     transaction-local `set_config('app.current_facility_id', ..., true)` and
+     `set_config('app.is_regional', ..., true)` compatible with PgBouncer/Neon.
+
+C. Hash-Chained Audit Log (`app/application/audit.py`)
+   - Serialized via PostgreSQL `pg_advisory_xact_lock(72839104)`.
+   - Each entry links `prev_hash`, monotonic `sequence_num`, actor/action/entity,
+     and canonical SHA-256 `payload_hash` (`GENESIS_HASH = "0" * 64`).
+   - Every append emits a signed Ed25519 checkpoint over `(sequence_num|entry_hash)`.
+   - `GET /api/v1/audit-logs/verify` recomputes every link and signature.
+
+--------------------------------------------------------------------------------
+11. DUAL GOLDEN FIXTURES & ERRATA IMPLEMENTATIONS
+--------------------------------------------------------------------------------
+Switchable live in UI (`POST /api/v1/fixtures/{fixture_id}/activate`):
+
+A. Fixture A: `problem_statement_xyz` (`5/100/20`, Erratum #1)
+   - `MED-X`: Demand 1.25/d, safety 5, 14d horizon (need = 22.5 -> 23).
+     * `FAC-A`: 5 on hand -> DOS = 4.0d, critical deficit = 18 units.
+     * `FAC-B`: 60 expiring in 14d + 40 standard (100 total; ATP = 77).
+     * Optimizer transfers **18 units** `B -> A` (not 25: weighted wastage 25.25 vs
+       28.75 under `1.5x` recipient expiry penalty). A's DOS rises `4.0d -> 18.4d`.
+   - `MED-Y`: `FAC-A` (80) rescues `FAC-B` (10) and `FAC-C` (15) to >= 66 units.
+   - `MED-Z`: `FAC-C` (120) redistributes surplus to `FAC-A` (20) and `FAC-B` (15).
+
+B. Fixture B: `operational_multibatch` (Errata #2 & #3)
+   - `MED-X` (Amoxicillin):
+     * `FAC-B` (2,400 tabs: 1,100 expiring in 12d + 1,300 std) transfers **700**
+       tabs `B -> A` and **35** tabs `B -> C` (curing C's 320 vs 355 deficit while
+       keeping B >= 989).
+     * `FAC-D` (`confidence=0.52`, `outbound_frozen=True`) is blocked as a donor.
+     * Procurement plans 1,000 tabs (`MOQ=500`) saving `INR 2,500` via transfer offset.
+   - `MED-Y` (Cold-chain Insulin, max 6 vials/dispatch): transfers **6** vials
+     `A -> B`, while `A -> C` is blocked (`COLD_CHAIN_UNVERIFIED` because `FAC-C`
+     has `is_cold_chain_verified=False`).
+   - `MED-W` (Cold-chain Oxytocin): 2-hop relay `B -> Hub A -> Remote SHC E`
+     transfers **30** ampoules (E DOS `1.5d -> 9.0d`), with zero donor expiry
+     wastage claim because B consumes 160 in 20d vs 60 expiring.
+
+--------------------------------------------------------------------------------
+12. ACCESSIBLE REACT FRONTEND & ENCRYPTED OFFLINE QUEUE
+--------------------------------------------------------------------------------
+Built with React 18, TypeScript strict, Vite route-level `React.lazy` splitting:
+  - Initial JS bundle: `index.js` (`7.72 kB` gzip) + `react-vendor` (`54.68 kB` gzip)
+    = `62.40 kB` gzipped (`charts` chunk lazy-loaded at `100.96 kB` gzip).
+  - Pages:
+    * `FrontlinePage.tsx`: Stock movement entry (`DISPENSE`, `RECEIPT`,
+      `ADJUSTMENT`), idempotent online submit or WebCrypto encrypted offline queue,
+      Recovery-Key DEK rewrap, donor confirmation, dispatch, & receipt.
+    * `CommandCenterPage.tsx`: Fixture A/B switcher, recompute trigger, audit
+      verification, KPI grid, lazy `ForecastChartAndTable` (Recharts bar chart
+      with Esc keyboard exit + 1:1 accessible HTML table toggle), transfer queue
+      with PDF gate-pass links, and procurement approval list.
+    * `WorkbenchPage.tsx`: Approval workbench with in-app step-up code & 30s
+      undo countdown (WCAG 3.3.4), Break-Glass dual-signature modal, delegation,
+      and accessible What-If simulator (slider + numeric input + +/- step buttons).
+  - Encrypted Offline Queue (`frontend/src/crypto/offlineQueue.ts`, Erratum #7):
+    * Random device AES-256-GCM DEK encrypts records in IndexedDB.
+    * Dual wrapped slots via PBKDF2-SHA256 (`120,000` iterations):
+      Slot 1 wrapped with user password KEK; Slot 2 wrapped with a 256-bit
+      Recovery Key so password resets can unwrap and re-wrap without data loss.
+    * Auto-locks and zeroizes in-memory DEK handle after 30 minutes idle.
+  - Accessibility (`ACCESSIBILITY.md` + `tests/wcag.spec.ts`):
+    * Skip link, `aria-live` polite status announcements, 24x24px+ touch targets,
+      320px responsive reflow, Light/Dark/Forced-Colors CSS tokens,
+      `prefers-reduced-motion`, multi-channel `RiskBadge` (SVG shape + diagonal
+      pattern + uppercase label + W3C contrast-verified colors), live `en`/`hi`
+      `<html lang>` switching, and verified W3C contrast (`6.38:1` to `18.00:1`).
+
+--------------------------------------------------------------------------------
+13. REST API SURFACE, DATABASE & VERCEL SERVERLESS DEPLOYMENT
+--------------------------------------------------------------------------------
+Vercel Architecture (`vercel.json` + `ADR-009-vercel-deployment.md`):
+  - `services.frontend`: `frontend/` (`vite`) serves static SPA at `/(.*)`.
+  - `services.backend`: `backend/` (`entrypoint: main:app`) serves FastAPI at
+    `/api/:path*`.
+  - `crons`: `GET /api/cron/nightly` (`0 2 * * *` UTC), secured via Bearer `CRON_SECRET`.
+  - DB Connection (`backend/app/adapters/postgres/session.py` + `alembic/env.py`):
+    * `normalize_database_url()` rewrites `postgres://` and `postgresql://` to
+      `postgresql+psycopg://` (using pure `psycopg[binary]` v3).
+    * Disables prepared statements (`prepare_threshold=None`) for PgBouncer/Neon.
+  - Error & Readiness Diagnostics (`routes_supply.py` + `app.py`):
+    * `GET /api/health` checks `users` table readiness without crashing startup
+      (`ready`, `empty_unseeded`, `missing_schema`, `sqlite_on_vercel`, `unreachable`).
+    * Unhandled runtime/DB exceptions log with `correlation_id` and return safe
+      RFC 9457 `application/problem+json` `500` responses without leaking secrets.
+
+Key API Endpoints:
+  - Auth: `POST /api/v1/auth/login`, `/refresh`, `/logout`, `/delegate`, `GET /me`
+  - Master & Fixtures: `GET /api/v1/facilities`, `/medicines`,
+    `POST /api/v1/fixtures/{fixture_id}/activate`
+  - Intelligence: `GET /api/v1/dashboard/summary` (keyset pagination),
+    `GET /api/v1/intelligence/stockouts`, `/expiries`,
+    `POST /api/v1/intelligence/recompute`
+  - Ledger: `POST /api/v1/ledger/events` (idempotent via `Idempotency-Key`)
+  - Transfers: `GET /api/v1/transfers`, `POST /api/v1/transfers/{id}/step-up`,
+    `/approve`, `/break-glass`, `/donor-confirm`, `/dispatch`, `/receive`,
+    `GET /api/v1/transfers/{id}/document.pdf`
+  - Procurement, Simulator & Audit: `GET /api/v1/procurement`,
+    `POST /api/v1/procurement/{id}/approve`, `POST /api/v1/simulator/what-if`,
+    `GET /api/v1/audit-logs`, `/audit-logs/verify`, `GET|POST /api/cron/nightly`
+
+Seeded Demo Accounts (obviously fake dev/demo credentials; password: `DemoPass#2026`):
+  `approver_reg` (REGIONAL_APPROVER), `manager_b` / `manager_a` (FACILITY_MANAGER),
+  `pharmacist_a` / `pharmacist_b` / `pharmacist_c` (PHARMACIST),
+  `auditor_1` (AUDITOR), `admin_1` (ADMIN).
+
+--------------------------------------------------------------------------------
+14. VERIFIED QUALITY, SECURITY, ACCESSIBILITY & BENCHMARK GATES (COMMIT c90ab63)
+--------------------------------------------------------------------------------
+- `make lint`: `ruff` (`C901<=10,ARG,PIE,RET,PERF`) 0 issues, `eslint` 0 issues,
+  secret scan passed (`121` files checked).
+- `make arch-check`: `import-linter` 2/2 contracts kept (`82` files, `300` deps).
+- `make typecheck`: `mypy --strict app` 0 issues (`51` files); `tsc --noEmit` 0 errors.
+- `make test`: 38 passed (isolated SQLite scope; PG RLS/triggers via Alembic DDL/CI),
+  **95.08%** domain statement+branch coverage.
+- `make a11y-ci`: 14/14 contrast tokens PASS (`6.38:1`–`18.00:1`), Playwright
+  `@wcag` 2 passed (`0` axe violations in Light & Dark, 320px reflow 0 overflow).
+- `make sec-scan`: `bandit` 0 findings, `pip-audit --local` 0 vulnerabilities
+  (local editable pkg skipped), `npm audit --audit-level=high` 0 vulnerabilities.
+- `make bench` (50 facilities x 200 medicines, 35 active MILP SKUs):
+  Forecasting 19.10 ms | Stage-1 HiGHS MILP 24.45 ms mean (26.05 ms p95) |
+  Full 50x200 pipeline 0.924 s | Cached Dashboard GET p95 4.92 ms |
+  What-If POST p95 24.61 ms.
+================================================================================

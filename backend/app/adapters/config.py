@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import base64
+import os
 import secrets
 from functools import lru_cache
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEFAULT_SQLITE_URL = "sqlite:///./aushadhipulse_dev.sqlite3"
+
+
+def _first_env(*names: str) -> str:
+    """Return the first non-empty stripped environment variable from names."""
+    for name in names:
+        if val := os.environ.get(name, "").strip():
+            return val
+    return ""
 
 
 def _ephemeral_hex() -> str:
@@ -45,7 +56,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> Settings:
-        """Fail fast in production if required secrets are missing or placeholders."""
+        """Apply Vercel Postgres/Supabase env fallbacks and fail fast if prod secrets missing."""
+        if self.database_url == _DEFAULT_SQLITE_URL and (
+            alt_url := _first_env("POSTGRES_URL", "POSTGRES_PRISMA_URL", "STORAGE_POSTGRES_URL")
+        ):
+            self.database_url = alt_url
+        if not self.direct_database_url:
+            self.direct_database_url = _first_env(
+                "POSTGRES_URL_NON_POOLING", "STORAGE_POSTGRES_URL_NON_POOLING"
+            )
+
         if self.environment == "production":
             for name, val in [
                 ("DATABASE_URL", self.database_url),

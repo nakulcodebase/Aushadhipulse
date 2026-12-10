@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from typing import Any, Protocol
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 from sqlalchemy import Engine, create_engine, event, text
@@ -11,18 +12,35 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.adapters.postgres.models import Base
 
+_UNSUPPORTED_LIBPQ_PARAMS = frozenset(
+    {"supa", "pgbouncer", "connection_limit", "pool_timeout", "schema"}
+)
+
 
 class _CursorConnection(Protocol):
     def cursor(self) -> Any: ...
 
 
 def normalize_database_url(database_url: str) -> str:
-    """Normalize postgres:// or postgresql:// URLs to SQLAlchemy psycopg v3 dialect."""
-    if database_url.startswith("postgres://"):
-        return "postgresql+psycopg://" + database_url[len("postgres://") :]
-    if database_url.startswith("postgresql://"):
-        return "postgresql+psycopg://" + database_url[len("postgresql://") :]
-    return database_url
+    """Normalize postgres URLs for psycopg v3 and strip provider-only query options."""
+    url = database_url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
+
+    if url.startswith("sqlite"):
+        return url
+
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    filtered = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _UNSUPPORTED_LIBPQ_PARAMS
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment))
 
 
 def create_db_engine(database_url: str) -> Engine:
